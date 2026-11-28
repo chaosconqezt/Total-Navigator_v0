@@ -1,0 +1,392 @@
+_version: 2
+app:
+  sandbox:
+    en: Sandbox
+    ru: Песочница
+  unrestricted:
+    en: No sandbox
+    ru: Без песочницы
+bottom:
+  view:
+    en: F3 View
+    ru: F3 Просмотр
+  edit:
+    en: F4 Edit
+    ru: F4 Редактор
+  copy:
+    en: F5 Copy
+    ru: F5 Копировать
+  move:
+    en: F6 Move
+    ru: F6 Переместить
+  create_dir:
+    en: F7 Folder
+    ru: F7 Папка
+  delete:
+    en: F8 Delete
+    ru: F8 Удалить
+  quit:
+    en: Alt+F4 Quit
+    ru: Alt+F4 Выход
+palette:
+  title:
+    en: Commands
+    ru: Команды
+  placeholder:
+    en: Type a command…
+    ru: Введите команду…
+  empty:
+    en: No matching commands
+    ru: Подходящих команд нет
+  view:
+    en: View
+    ru: Просмотр
+  edit:
+    en: Edit
+    ru: Редактировать
+  copy:
+    en: Copy
+    ru: Копировать
+  move:
+    en: Move
+    ru: Переместить
+  rename:
+    en: Rename
+    ru: Переименовать
+  create_dir:
+    en: New folder
+    ru: Новая папка
+  create_file:
+    en: New file
+    ru: Новый файл
+  delete:
+    en: Delete
+    ru: Удалить
+  refresh:
+    en: Refresh
+    ru: Обновить
+  toggle_hidden:
+    en: Show/hide hidden
+    ru: Показать/скрыть скрытые
+  switch_pane:
+    en: Switch pane
+    ru: Сменить панель
+  showcase:
+    en: UI tokens
+    ru: Токены UI
+  quit:
+    en: Quit
+    ru: Выход
+common:
+  retry:
+    en: Retry
+    ru: Повторить
+  cancel:
+    en: Cancel
+    ru: Отмена
+  close:
+    en: Close
+    ru: Закрыть
+  create:
+    en: Create
+    ru: Создать
+  delete:
+    en: Delete
+    ru: Удалить
+  rename:
+    en: Rename
+    ru: Переименовать
+  copy:
+    en: Copy
+    ru: Копировать
+  move:
+    en: Move
+    ru: Переместить
+command:
+  copy:
+    en: Copy
+    ru: Копирование
+  move:
+    en: Move
+    ru: Перемещение
+  delete:
+    en: Delete
+    ru: Удаление
+  rename:
+    en: Rename
+    ru: Переименование
+  create_dir:
+    en: New folder
+    ru: Новая папка
+  create_file:
+    en: New file
+    ru: Новый файл
+notice:
+  done:
+    en: "%{action} · %{count}"
+    ru: "%{action} · %{count}"
+  done_skipped:
+    en: "%{action} · %{count} · skipped %{skipped}"
+    ru: "%{action} · %{count} · пропущено %{skipped}"
+  checking_conflicts:
+    en: Checking for conflicts…
+    ru: Проверка конфликтов…
+dialog:
+  rename:
+    title:
+      en: Rename
+      ru: Переименовать
+  create_dir:
+    title:
+      en: New folder
+      ru: Новая папка
+    placeholder:
+      en: Folder name
+      ru: Имя папки
+  create_file:
+    title:
+      en: New file
+      ru: Новый файл
+    placeholder:
+      en: File name
+      ru: Имя файла
+  delete:
+    one:
+      en: "Delete “%{name}”?"
+      ru: "Удалить «%{name}»?"
+    many:
+      en: "Delete %{count} objects?"
+      ru: "Удалить объекты: %{count}?"
+    description:
+      en: Objects are moved to the Recycle Bin.
+      ru: Объекты будут перемещены в корзину.
+  copy:
+    title:
+      en: Copy to
+      ru: Копировать в
+  move:
+    title:
+      en: Move to
+      ru: Переместить в
+  conflict:
+    one:
+      en: "“%{name}” already exists"
+      ru: "«%{name}» уже существует"
+    many:
+      en: "%{count} items already exist"
+      ru: "%{count} объектов уже существует"
+    hint:
+      en: Choose what to do with the existing items.
+      ru: Выберите, что делать с существующими объектами.
+    target:
+      en: "Target folder: %{path}"
+      ru: "Папка назначения: %{path}"
+    more:
+      en: "…and %{count} more"
+      ru: "…и ещё %{count}"
+    overwrite:
+      en: Overwrite
+      ru: Перезаписать
+    skip:
+      en: Skip
+      ru: Пропустить
+    rename:
+      en: Rename
+      ru: Переименовать
+  target:
+    label:
+      en: Destination folder
+      ru: Папка назначения
+pane:
+  left:
+    en: Left panel
+    ru: Левая панель
+  right:
+    en: Right panel
+    ru: Правая панель
+  empty:
+    en: This folder is empty
+    ru: Папка пуста
+  loading:
+    en: Loading…
+    ru: Загрузка…
+  directory_tag:
+    en: <DIR>
+    ru: <ПАПКА>
+  size_calculating:
+    en: "…"
+    ru: "…"
+  parent_label:
+    en: Parent folder
+    ru: Родительская папка
+  filter:
+    label:
+      en: Filter
+      ru: Фильтр
+    placeholder:
+      en: Type to filter…
+      ru: Начните вводить…
+    hint:
+      en: Enter applies · Esc clears
+      ru: Enter применить · Esc сбросить
+    chip:
+      en: "Filter: %{query}"
+      ru: "Фильтр: %{query}"
+  column:
+    name:
+      en: Name
+      ru: Имя
+    size:
+      en: Size
+      ru: Размер
+    modified:
+      en: Modified
+      ru: Изменён
+  status:
+    items:
+      en: "%{count} objects"
+      ru: "%{count} объектов"
+    one_item:
+      en: "%{count} object"
+      ru: "%{count} объект"
+    marked:
+      en: "Marked: %{count} · %{size}"
+      ru: "Отмечено: %{count} · %{size}"
+status:
+  hint:
+    en: Tab pane · Enter open · Insert mark · Space size · Ctrl+A all
+    ru: Tab панель · Enter открыть · Insert отметить · Space размер · Ctrl+A все
+  directory_size:
+    en: "Σ %{size}"
+    ru: "Σ %{size}"
+  disk:
+    en: "Σ %{size} · free %{free}"
+    ru: "Σ %{size} · свободно %{free}"
+viewer:
+  hint:
+    en: Esc — close
+    ru: Esc — закрыть
+  loading:
+    en: Loading…
+    ru: Загрузка…
+  empty:
+    en: The file is empty
+    ru: Файл пуст
+  truncated:
+    en: Showing the first 2 MB
+    ru: Показаны первые 2 МБ
+editor:
+  hint:
+    en: Enter newline · Ctrl+S save · Esc close
+    ru: Enter перенос · Ctrl+S сохранить · Esc закрыть
+  dirty:
+    en: Unsaved changes
+    ru: Есть изменения
+  saving:
+    en: Saving…
+    ru: Сохранение…
+  loading:
+    en: Loading…
+    ru: Загрузка…
+  saved:
+    en: Saved
+    ru: Сохранено
+  too_large:
+    en: The file is too large to edit
+    ru: Файл слишком велик для редактирования
+  placeholder:
+    en: Start typing…
+    ru: Начните вводить…
+  discard:
+    title:
+      en: Discard changes?
+      ru: Отменить изменения?
+    description:
+      en: Unsaved changes will be lost.
+      ru: Несохранённые изменения будут потеряны.
+    ok:
+      en: Discard
+      ru: Отменить
+showcase:
+  open:
+    en: UI tokens
+    ru: Токены UI
+  close:
+    en: Back
+    ru: Назад
+  shortcut:
+    en: F12 — UI tokens · Esc — back
+    ru: F12 — токены UI · Esc — назад
+  title:
+    en: UI tokens
+    ru: Токены интерфейса
+  hint:
+    en: Hover and press the controls to check their states. Changes to a token must be reflected here.
+    ru: Наведите и нажмите на контролы, чтобы проверить состояния. Любое изменение токена должно попадать сюда.
+  colors:
+    en: Surfaces and colors
+    ru: Поверхности и цвета
+  buttons:
+    en: Buttons
+    ru: Кнопки
+  bottom_bar:
+    en: Bottom bar
+    ru: Нижняя панель
+  badges:
+    en: Status badges
+    ru: Бейджи состояния
+  path:
+    en: Path segments
+    ru: Сегменты пути
+  inputs:
+    en: Inputs
+    ru: Поля ввода
+  typography:
+    en: Typography
+    ru: Типографика
+  rows:
+    en: File rows
+    ru: Строки файлов
+  density:
+    en: Density and columns
+    ru: Плотность и колонки
+  filter:
+    en: Filter
+    ru: Фильтр
+  language:
+    en: Language
+    ru: Язык
+  theme:
+    en: Theme
+    ru: Тема
+error:
+  sandbox_unavailable:
+    en: The sandbox folder is unavailable
+    ru: Папка песочницы недоступна
+  not_found:
+    en: "Not found: %{path}"
+    ru: "Не найдено: %{path}"
+  not_a_directory:
+    en: "Not a folder: %{path}"
+    ru: "Это не папка: %{path}"
+  permission_denied:
+    en: "Access denied: %{path}"
+    ru: "Нет доступа: %{path}"
+  outside_sandbox:
+    en: "Outside the sandbox: %{path}"
+    ru: "За пределами песочницы: %{path}"
+  canceled:
+    en: Operation canceled
+    ru: Операция отменена
+  io:
+    en: "%{path}: %{message}"
+    ru: "%{path}: %{message}"
+  name_empty:
+    en: Enter a name
+    ru: Введите имя
+  name_reserved:
+    en: This name is reserved
+    ru: Это имя зарезервировано
+  name_invalid:
+    en: The name contains characters that are not allowed
+    ru: В имени есть недопустимые символы

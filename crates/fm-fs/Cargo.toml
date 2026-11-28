@@ -1,0 +1,10 @@
+[package]
+name = "fm-fs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+fm-core.workspace = true
+sysinfo.workspace = true
+trash.workspace = true

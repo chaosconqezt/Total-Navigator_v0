@@ -1,0 +1,11 @@
+[package]
+name = "fm-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+fm-core.workspace = true
+fm-fs.workspace = true
+fm-ui.workspace = true
+gpui-kit.workspace = true

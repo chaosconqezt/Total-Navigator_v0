@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/fm-app",
+    "crates/fm-core",
+    "crates/fm-fs",
+    "crates/fm-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+
+[workspace.dependencies]
+fm-core = { path = "crates/fm-core" }
+fm-fs = { path = "crates/fm-fs" }
+fm-ui = { path = "crates/fm-ui" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+gpui-kit = "0.11.0"
+rust-i18n = "4.2"
+serde = { version = "1", features = ["derive"] }
+sys-locale = { version = "0.3", default-features = false }
+sysinfo = { version = "0.31", default-features = false, features = ["disk"] }
+toml = "0.8"
+trash = "5"
+
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+debug = false
