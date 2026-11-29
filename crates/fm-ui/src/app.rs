@@ -22,10 +22,9 @@ use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Context, DismissEvent, Entity, FocusHandle,
-    Focusable as _, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render,
-    ScrollStrategy, Styled as _, Subscription, UniformListScrollHandle, WeakEntity, Window,
-    WindowBounds, WindowOptions, actions, div, size,
+    AppContext as _, Context, DismissEvent, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, ScrollStrategy,
+    Styled as _, Subscription, UniformListScrollHandle, WeakEntity, Window, actions, div,
 };
 
 use crate::showcase::Showcase;
@@ -34,10 +33,10 @@ use crate::theme::TextToken as _;
 use crate::views;
 use crate::views::dialogs;
 use crate::views::drive_menu::DriveChoice;
-use crate::views::editor::{EDITOR_CONTEXT, EditorWindow};
+use crate::views::editor::EditorHost;
 use crate::views::menu_bar::{MenuState, TopMenu};
 use crate::views::pane_view::error_message;
-use crate::views::viewer::{VIEWER_CONTEXT, ViewerWindow};
+use crate::views::viewer::ViewerHost;
 
 /// Контекст клавиатуры всего окна.
 pub(crate) const KEY_CONTEXT: &str = "TotalNavigator";
@@ -89,13 +88,6 @@ actions!(
         View,
         ToggleHidden,
         Edit,
-        SaveEditor,
-        GoToLine,
-        CloseEditorWindow,
-        CloseViewerWindow,
-        ZoomIn,
-        ZoomOut,
-        ZoomReset,
         InvertMarks,
         ToggleShowcase,
         CloseShowcase,
@@ -129,8 +121,8 @@ pub struct TotalNavigator {
     filter: Entity<InputState>,
     filter_visible: bool,
     _filter_subscription: Subscription,
-    viewers: Vec<OpenViewer>,
-    editors: Vec<OpenEditor>,
+    viewers: ViewerHost,
+    editors: EditorHost,
     command_palette: Entity<CommandState>,
     drive_menu: Option<PaneSide>,
     drive_popup: Option<Entity<PopupMenu>>,
@@ -141,20 +133,6 @@ pub struct TotalNavigator {
     watcher: Option<fm_fs::watcher::DirectoryWatcher>,
     watcher_failed: Option<PathBuf>,
     _theme_subscription: Option<Subscription>,
-}
-
-/// Независимое окно просмотрщика, открытое из панели.
-struct OpenViewer {
-    path: PathBuf,
-    window: AnyWindowHandle,
-    view: Entity<ViewerWindow>,
-}
-
-/// Независимое окно редактора, открытое из панели.
-struct OpenEditor {
-    path: PathBuf,
-    window: AnyWindowHandle,
-    view: Entity<EditorWindow>,
 }
 
 /// Длительная операция, ожидающая своей очереди.
@@ -277,21 +255,13 @@ impl TotalNavigator {
         bindings.extend([
             KeyBinding::new("ctrl-k", ToggleCommandPalette, Some(KEY_CONTEXT)),
             KeyBinding::new("ctrl-k", ToggleCommandPalette, Some(KEY_CONTEXT_OVERLAY)),
-            KeyBinding::new("ctrl-s", SaveEditor, Some(EDITOR_CONTEXT)),
-            KeyBinding::new("ctrl-g", GoToLine, Some(EDITOR_CONTEXT)),
-            KeyBinding::new("ctrl-w", CloseEditorWindow, Some(EDITOR_CONTEXT)),
-            KeyBinding::new("escape", CloseViewerWindow, Some(VIEWER_CONTEXT)),
-            KeyBinding::new("ctrl-w", CloseViewerWindow, Some(VIEWER_CONTEXT)),
-            KeyBinding::new("ctrl-=", ZoomIn, Some(EDITOR_CONTEXT)),
-            KeyBinding::new("ctrl-shift-=", ZoomIn, Some(EDITOR_CONTEXT)),
-            KeyBinding::new("ctrl-+", ZoomIn, Some(EDITOR_CONTEXT)),
-            KeyBinding::new("ctrl--", ZoomOut, Some(EDITOR_CONTEXT)),
-            KeyBinding::new("ctrl-0", ZoomReset, Some(EDITOR_CONTEXT)),
             KeyBinding::new("ctrl-w", CloseShowcase, Some(KEY_CONTEXT_OVERLAY)),
             KeyBinding::new("space", CalculateSize, Some(KEY_CONTEXT)),
             KeyBinding::new("alt-shift-enter", CalculateAllSizes, Some(KEY_CONTEXT)),
         ]);
         cx.bind_keys(bindings);
+        views::viewer::init(cx);
+        views::editor::init(cx);
 
         cx.defer_in(window, |this, window, cx| {
             window.focus(&this.focus_handle, cx);
@@ -336,8 +306,8 @@ impl TotalNavigator {
             filter,
             filter_visible: false,
             _filter_subscription: filter_subscription,
-            viewers: Vec::new(),
-            editors: Vec::new(),
+            viewers: ViewerHost::default(),
+            editors: EditorHost::default(),
             command_palette,
             drive_menu: None,
             drive_popup: None,
@@ -2224,48 +2194,8 @@ impl TotalNavigator {
         let path = entry.path().to_path_buf();
         let title = entry.name().to_string();
 
-        let open: HashSet<_> = cx
-            .windows()
-            .iter()
-            .map(|handle| handle.window_id())
-            .collect();
-        self.viewers
-            .retain(|viewer| open.contains(&viewer.window.window_id()));
-
-        if let Some(existing) = self.viewers.iter().find(|viewer| viewer.path == path) {
-            let view = existing.view.clone();
-            let _ = existing.window.update(cx, |_, window, cx| {
-                window.activate_window();
-                view.update(cx, |view, cx| view.focus(window, cx));
-            });
-            return;
-        }
-
-        let view_boundary = boundary.clone();
-        let view_path = path.clone();
-        let result = gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(theme::viewer_window_width(), theme::viewer_window_height()),
-                    cx,
-                ))),
-                ..WindowOptions::default()
-            },
-            cx,
-            move |window, cx| {
-                window.set_window_title(&format!("{title} — Total Navigator"));
-                cx.new(|cx| ViewerWindow::new(window, cx, view_boundary, view_path))
-            },
-        );
-
-        match result {
-            Ok((window, view)) => self.viewers.push(OpenViewer { path, window, view }),
-            Err(error) => {
-                let message =
-                    rust_i18n::t!("viewer.open_failed", message = error.to_string()).to_string();
-                self.set_notice(message, true, cx);
-            }
+        if let Err(message) = self.viewers.open(boundary, path, title, cx) {
+            self.set_notice(message, true, cx);
         }
     }
 
@@ -2284,48 +2214,8 @@ impl TotalNavigator {
         let path = entry.path().to_path_buf();
         let title = entry.name().to_string();
 
-        let open: HashSet<_> = cx
-            .windows()
-            .iter()
-            .map(|handle| handle.window_id())
-            .collect();
-        self.editors
-            .retain(|editor| open.contains(&editor.window.window_id()));
-
-        if let Some(existing) = self.editors.iter().find(|editor| editor.path == path) {
-            let view = existing.view.clone();
-            let _ = existing.window.update(cx, |_, window, cx| {
-                window.activate_window();
-                view.update(cx, |view, cx| view.focus(window, cx));
-            });
-            return;
-        }
-
-        let view_boundary = boundary.clone();
-        let view_path = path.clone();
-        let result = gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(theme::editor_window_width(), theme::editor_window_height()),
-                    cx,
-                ))),
-                ..WindowOptions::default()
-            },
-            cx,
-            move |window, cx| {
-                window.set_window_title(&format!("{title} — Total Navigator"));
-                cx.new(|cx| EditorWindow::new(window, cx, view_boundary, view_path))
-            },
-        );
-
-        match result {
-            Ok((window, view)) => self.editors.push(OpenEditor { path, window, view }),
-            Err(error) => {
-                let message =
-                    rust_i18n::t!("editor.open_failed", message = error.to_string()).to_string();
-                self.set_notice(message, true, cx);
-            }
+        if let Err(message) = self.editors.open(boundary, path, title, cx) {
+            self.set_notice(message, true, cx);
         }
     }
 

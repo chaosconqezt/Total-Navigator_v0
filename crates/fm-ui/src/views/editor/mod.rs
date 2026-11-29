@@ -10,6 +10,7 @@ mod dialogs;
 mod header;
 mod validation;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use fm_fs::{Boundary, FileStamp, FsError, LineEnding, TextEncoding, WrittenText};
@@ -17,17 +18,119 @@ use gpui_kit::component::input::{EditorState, GutterDecorationCollection, InputE
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::{ActiveTheme as _, IndexPath, v_flex};
 use gpui_kit::{
-    AppContext as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, ScrollDelta, ScrollEvent, SharedString, Styled as _,
-    Subscription, Window,
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, ScrollDelta,
+    ScrollEvent, SharedString, Styled as _, Subscription, Window, WindowBounds, WindowOptions,
+    actions, size,
 };
 
-use crate::app::{CloseEditorWindow, GoToLine, SaveEditor, ZoomIn, ZoomOut, ZoomReset};
 use crate::theme;
 use crate::theme::TextToken as _;
 
 /// Контекст клавиатуры окна редактора.
 pub(crate) const EDITOR_CONTEXT: &str = "TotalNavigatorEditor";
+
+actions!(
+    total_navigator_editor,
+    [
+        SaveEditor,
+        GoToLine,
+        CloseEditorWindow,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
+    ]
+);
+
+/// Регистрирует клавиши окна редактора. Новые фичевые шорткаты F4
+/// добавляются здесь, а не в `app.rs`.
+pub(crate) fn init(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-s", SaveEditor, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("ctrl-g", GoToLine, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("ctrl-w", CloseEditorWindow, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("ctrl-=", ZoomIn, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("ctrl-shift-=", ZoomIn, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("ctrl-+", ZoomIn, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("ctrl--", ZoomOut, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("ctrl-0", ZoomReset, Some(EDITOR_CONTEXT)),
+    ]);
+}
+
+/// Реестр открытых окон редактора: одно окно на путь.
+///
+/// Живёт в модуле фичи, чтобы открытие, фокус и будущие команды F4
+/// не требовали правок общего `app.rs`.
+#[derive(Default)]
+pub(crate) struct EditorHost {
+    windows: Vec<OpenEditor>,
+}
+
+impl EditorHost {
+    /// Открывает окно для пути или активирует уже открытое.
+    ///
+    /// При ошибке создания окна возвращает готовое для статусной строки
+    /// сообщение; состояние приложения остаётся прежним.
+    pub(crate) fn open(
+        &mut self,
+        boundary: Boundary,
+        path: PathBuf,
+        title: String,
+        cx: &mut App,
+    ) -> Result<(), String> {
+        let open: HashSet<_> = cx
+            .windows()
+            .iter()
+            .map(|handle| handle.window_id())
+            .collect();
+        self.windows
+            .retain(|editor| open.contains(&editor.window.window_id()));
+
+        if let Some(existing) = self.windows.iter().find(|editor| editor.path == path) {
+            let view = existing.view.clone();
+            let _ = existing.window.update(cx, |_, window, cx| {
+                window.activate_window();
+                view.update(cx, |view, cx| view.focus(window, cx));
+            });
+            return Ok(());
+        }
+
+        let view_boundary = boundary.clone();
+        let view_path = path.clone();
+        let result = gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(theme::editor_window_width(), theme::editor_window_height()),
+                    cx,
+                ))),
+                ..WindowOptions::default()
+            },
+            cx,
+            move |window, cx| {
+                window.set_window_title(&format!("{title} — Total Navigator"));
+                cx.new(|cx| EditorWindow::new(window, cx, view_boundary, view_path))
+            },
+        );
+
+        match result {
+            Ok((window, view)) => {
+                self.windows.push(OpenEditor { path, window, view });
+                Ok(())
+            }
+            Err(error) => {
+                Err(rust_i18n::t!("editor.open_failed", message = error.to_string()).to_string())
+            }
+        }
+    }
+}
+
+/// Независимое окно редактора, открытое из панели.
+struct OpenEditor {
+    path: PathBuf,
+    window: AnyWindowHandle,
+    view: Entity<EditorWindow>,
+}
 
 /// Самостоятельное окно редактора.
 pub(crate) struct EditorWindow {

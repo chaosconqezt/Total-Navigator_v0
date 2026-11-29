@@ -4,23 +4,110 @@
 //! строк для больших файлов и отдаёт страницы в `uniform_list`. Окно держит
 //! только шапку, фокус и клавиши.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use fm_fs::Boundary;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AppContext as _, Context, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Window, div,
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, FocusHandle, FontWeight,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, SharedString,
+    Styled as _, Window, WindowBounds, WindowOptions, actions, div, size,
 };
 
-use crate::app::CloseViewerWindow;
 use crate::theme;
 use crate::theme::TextToken as _;
 use crate::views::preview::PreviewView;
 
 /// Контекст клавиатуры окна просмотрщика.
 pub(crate) const VIEWER_CONTEXT: &str = "TotalNavigatorViewer";
+
+actions!(total_navigator_viewer, [CloseViewerWindow]);
+
+/// Регистрирует клавиши окна просмотрщика. Новые фичевые шорткаты F3
+/// добавляются здесь, а не в `app.rs`.
+pub(crate) fn init(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("escape", CloseViewerWindow, Some(VIEWER_CONTEXT)),
+        KeyBinding::new("ctrl-w", CloseViewerWindow, Some(VIEWER_CONTEXT)),
+    ]);
+}
+
+/// Реестр открытых окон просмотрщика: одно окно на путь.
+///
+/// Живёт в модуле фичи, чтобы открытие, фокус и будущие команды F3
+/// не требовали правок общего `app.rs`.
+#[derive(Default)]
+pub(crate) struct ViewerHost {
+    windows: Vec<OpenViewer>,
+}
+
+impl ViewerHost {
+    /// Открывает окно для пути или активирует уже открытое.
+    ///
+    /// При ошибке создания окна возвращает готовое для статусной строки
+    /// сообщение; состояние приложения остаётся прежним.
+    pub(crate) fn open(
+        &mut self,
+        boundary: Boundary,
+        path: PathBuf,
+        title: String,
+        cx: &mut App,
+    ) -> Result<(), String> {
+        let open: HashSet<_> = cx
+            .windows()
+            .iter()
+            .map(|handle| handle.window_id())
+            .collect();
+        self.windows
+            .retain(|viewer| open.contains(&viewer.window.window_id()));
+
+        if let Some(existing) = self.windows.iter().find(|viewer| viewer.path == path) {
+            let view = existing.view.clone();
+            let _ = existing.window.update(cx, |_, window, cx| {
+                window.activate_window();
+                view.update(cx, |view, cx| view.focus(window, cx));
+            });
+            return Ok(());
+        }
+
+        let view_boundary = boundary.clone();
+        let view_path = path.clone();
+        let result = gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(theme::viewer_window_width(), theme::viewer_window_height()),
+                    cx,
+                ))),
+                ..WindowOptions::default()
+            },
+            cx,
+            move |window, cx| {
+                window.set_window_title(&format!("{title} — Total Navigator"));
+                cx.new(|cx| ViewerWindow::new(window, cx, view_boundary, view_path))
+            },
+        );
+
+        match result {
+            Ok((window, view)) => {
+                self.windows.push(OpenViewer { path, window, view });
+                Ok(())
+            }
+            Err(error) => {
+                Err(rust_i18n::t!("viewer.open_failed", message = error.to_string()).to_string())
+            }
+        }
+    }
+}
+
+/// Независимое окно просмотрщика, открытое из панели.
+struct OpenViewer {
+    path: PathBuf,
+    window: AnyWindowHandle,
+    view: gpui_kit::Entity<ViewerWindow>,
+}
 
 /// Самостоятельное окно просмотрщика.
 pub(crate) struct ViewerWindow {
