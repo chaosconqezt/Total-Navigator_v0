@@ -2,8 +2,8 @@
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::h_flex;
 use gpui_kit::component::tag::Tag;
+use gpui_kit::component::{Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement as _, SharedString, Styled as _,
@@ -14,12 +14,13 @@ use fm_core::entry::format_size;
 
 use crate::app::TotalNavigator;
 use crate::theme;
+use crate::theme::TextToken as _;
 use crate::views::pane_view::{current_entry_label, marked_label, row_count_label};
 
 pub(crate) fn render(app: &TotalNavigator, cx: &mut Context<TotalNavigator>) -> impl IntoElement {
     let theme = cx.theme();
-    let background = theme.muted;
-    let border = theme.border;
+    let background = theme.status_bar;
+    let border = theme.status_bar_border;
     let muted_foreground = theme.muted_foreground;
     let danger = theme.danger;
 
@@ -44,17 +45,29 @@ pub(crate) fn render(app: &TotalNavigator, cx: &mut Context<TotalNavigator>) -> 
         if enabled {
             Tag::secondary()
                 .outline()
+                .small()
+                .text_body()
                 .child(SharedString::from(rust_i18n::t!("app.sandbox").to_string()))
         } else {
-            Tag::warning().child(SharedString::from(
+            Tag::warning().small().text_body().child(SharedString::from(
                 rust_i18n::t!("app.unrestricted").to_string(),
             ))
         }
     });
 
-    let busy = app
-        .busy_label()
-        .map(|label| (label.to_owned(), app.busy_cancellable()));
+    let busy = app.busy_snapshot().map(|snapshot| {
+        let label = match snapshot.progress.items_total {
+            Some(total) if total > 0 => rust_i18n::t!(
+                "status.progress",
+                label = snapshot.label,
+                done = snapshot.progress.items_done,
+                total = total
+            )
+            .to_string(),
+            _ => snapshot.label,
+        };
+        (label, app.busy_cancellable())
+    });
     let notice = app.notice().map(|(text, error)| (text.to_owned(), error));
 
     let right: AnyElement = if let Some((label, cancellable)) = busy {
@@ -64,6 +77,7 @@ pub(crate) fn render(app: &TotalNavigator, cx: &mut Context<TotalNavigator>) -> 
         if cancellable {
             row = row.child(
                 Button::new("cancel-operation")
+                    .small()
                     .ghost()
                     .w(theme::button_width())
                     .label(rust_i18n::t!("common.cancel").to_string())
@@ -89,6 +103,7 @@ pub(crate) fn render(app: &TotalNavigator, cx: &mut Context<TotalNavigator>) -> 
         .h(theme::bar_height())
         .px_2()
         .gap_3()
+        .text_body()
         .bg(background)
         .border_t_1()
         .border_color(border)

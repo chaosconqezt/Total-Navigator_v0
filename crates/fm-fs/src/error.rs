@@ -10,9 +10,11 @@ use std::path::{Path, PathBuf};
 pub enum FsError {
     NotFound(PathBuf),
     NotADirectory(PathBuf),
+    NotText(PathBuf),
     PermissionDenied(PathBuf),
     OutsideSandbox { path: PathBuf, root: PathBuf },
     Canceled,
+    Watch(String),
     Io { path: PathBuf, message: String },
 }
 
@@ -35,10 +37,12 @@ impl FsError {
         match self {
             Self::NotFound(path)
             | Self::NotADirectory(path)
+            | Self::NotText(path)
             | Self::PermissionDenied(path)
             | Self::Io { path, .. } => Some(path),
             Self::OutsideSandbox { path, .. } => Some(path),
             Self::Canceled => None,
+            Self::Watch(_) => None,
         }
     }
 }
@@ -48,6 +52,7 @@ impl std::fmt::Display for FsError {
         match self {
             Self::NotFound(path) => write!(f, "not found: {}", path.display()),
             Self::NotADirectory(path) => write!(f, "not a directory: {}", path.display()),
+            Self::NotText(path) => write!(f, "not a text file: {}", path.display()),
             Self::PermissionDenied(path) => write!(f, "permission denied: {}", path.display()),
             Self::OutsideSandbox { path, root } => write!(
                 f,
@@ -56,6 +61,7 @@ impl std::fmt::Display for FsError {
                 root.display()
             ),
             Self::Canceled => write!(f, "operation canceled"),
+            Self::Watch(message) => write!(f, "watcher: {message}"),
             Self::Io { path, message } => write!(f, "{}: {message}", path.display()),
         }
     }

@@ -85,7 +85,7 @@ impl AppState {
     }
 
     /// Каталог, куда операции копирования/переноса кладут файлы.
-    pub fn target_dir(&self) -> &Path {
+    pub fn target_dir(&self) -> Option<&Path> {
         self.other_pane().tab().path()
     }
 }

@@ -3,16 +3,17 @@
 use fm_core::command::Command;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::h_flex;
+use gpui_kit::component::{Sizable as _, h_flex};
 use gpui_kit::{Context, IntoElement, ParentElement as _, Styled as _, div};
 
 use crate::app::TotalNavigator;
 use crate::theme;
+use crate::theme::TextToken as _;
 
 pub(crate) fn render(app: &TotalNavigator, cx: &mut Context<TotalNavigator>) -> impl IntoElement {
     let theme = cx.theme();
-    let background = theme.muted;
-    let border = theme.border;
+    let background = theme.status_bar;
+    let border = theme.status_bar_border;
 
     let showcase_label = if app.is_showcase_open() {
         rust_i18n::t!("showcase.close").to_string()
@@ -24,6 +25,7 @@ pub(crate) fn render(app: &TotalNavigator, cx: &mut Context<TotalNavigator>) -> 
         .h(theme::bar_height())
         .px_2()
         .gap_2()
+        .text_body()
         .bg(background)
         .border_t_1()
         .border_color(border)
@@ -106,6 +108,7 @@ pub(crate) fn render(app: &TotalNavigator, cx: &mut Context<TotalNavigator>) -> 
         )
         .child(
             Button::new("toggle-showcase")
+                .small()
                 .w(theme::button_width())
                 .label(showcase_label)
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -121,6 +124,7 @@ fn command_button(
     cx: &mut Context<TotalNavigator>,
 ) -> Button {
     Button::new(id)
+        .small()
         .label(label)
         .on_click(cx.listener(move |this, _, window, cx| {
             this.run_command(command, window, cx);

@@ -7,19 +7,21 @@ use std::time::SystemTime;
 
 use fm_core::entry::{FileEntry, SortKey, SortOrder, SortSpec, format_modified, format_size};
 use fm_core::state::PaneSide;
+use gpui_kit::base::Selectable as _;
 use gpui_kit::component::breadcrumb::{Breadcrumb, BreadcrumbItem};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    Anchor, AnyElement, Context, Hsla, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity,
-    div, uniform_list,
+    anchored, deferred, div, uniform_list,
 };
 
 use crate::app::TotalNavigator;
 use crate::theme;
+use crate::theme::TextToken as _;
 
 /// Цвета строки, снятые из темы на время кадра.
 #[derive(Clone, Copy)]
@@ -75,6 +77,7 @@ pub(crate) fn render_pane(
     cx: &mut Context<TotalNavigator>,
 ) -> AnyElement {
     let theme = cx.theme();
+    let palette = theme::palette(theme);
     let active = app.state().active() == side;
     let tab = app.state().pane(side).tab();
     let rows = tab.rows_rc();
@@ -89,15 +92,15 @@ pub(crate) fn render_pane(
         foreground: theme.foreground,
         muted: theme.muted,
         muted_foreground: theme.muted_foreground,
-        cursor: theme::cursor_background(theme, active),
-        cursor_foreground: theme::cursor_foreground(theme, active),
-        marked: theme::marked_background(theme),
-        marked_foreground: theme::marked_foreground(theme),
+        cursor: theme::cursor_background(&palette, active),
+        cursor_foreground: theme::cursor_foreground(&palette, active),
+        marked: theme::marked_background(&palette),
+        marked_foreground: theme::marked_foreground(&palette),
         border: theme.border,
-        folder_icon: theme::folder_icon(theme),
-        file_icon: theme::file_icon(theme),
-        missing: theme::compare_missing(theme),
-        newer: theme::compare_newer(theme),
+        folder_icon: theme::folder_icon(&palette),
+        file_icon: theme::file_icon(&palette),
+        missing: theme::compare_missing(&palette),
+        newer: theme::compare_newer(&palette),
     };
     let border = theme.border;
     let header_background = if active {
@@ -130,12 +133,31 @@ pub(crate) fn render_pane(
         PaneSide::Right => rust_i18n::t!("pane.right").to_string(),
     };
     let title_color = if active { foreground } else { muted_foreground };
-    let boundary = tab.boundary().to_path_buf();
-    let full_path = tab.path().to_path_buf();
+    let path_element: AnyElement = match tab.path() {
+        Some(full_path) => path_breadcrumb(
+            side,
+            full_path,
+            tab.boundary(),
+            active,
+            foreground,
+            muted_foreground,
+            weak.clone(),
+        ),
+        None => div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_body()
+            .text_color(title_color)
+            .child(SharedString::from(tab.display_path()))
+            .into_any_element(),
+    };
     let tab_counter = tab_count_label(
         app.state().pane(side).tabs().len(),
         app.state().pane(side).active_ix(),
     );
+    let drive_open = app.drive_menu_side() == Some(side);
+    let drive_popup = drive_open.then(|| app.drive_popup()).flatten();
     let tabs_len = app.state().pane(side).tabs().len();
     let active_tab = app.state().pane(side).active_ix();
     let tab_elements: Vec<Tab> = if tabs_len > 1 {
@@ -150,6 +172,7 @@ pub(crate) fn render_pane(
                         "pane-tab-close-{}-{index}",
                         side.index()
                     )))
+                    .small()
                     .ghost()
                     .icon(IconName::Close)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -211,6 +234,7 @@ pub(crate) fn render_pane(
             .justify_center()
             .child(
                 div()
+                    .text_body()
                     .text_color(muted_foreground)
                     .child(rust_i18n::t!("pane.empty").to_string()),
             )
@@ -232,6 +256,7 @@ pub(crate) fn render_pane(
                 .h(theme::bar_height())
                 .px_2()
                 .gap_2()
+                .text_body()
                 .bg(header_background)
                 .border_b_1()
                 .border_color(border)
@@ -245,15 +270,35 @@ pub(crate) fn render_pane(
                         .text_color(title_color)
                         .child(SharedString::from(title)),
                 )
-                .child(path_breadcrumb(
-                    side,
-                    &full_path,
-                    &boundary,
-                    active,
-                    foreground,
-                    muted_foreground,
-                    weak.clone(),
-                ))
+                .child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .child(
+                            Button::new(("pane-drive", side.index()))
+                                .icon(IconName::HardDrive)
+                                .tooltip(rust_i18n::t!("pane.drives.tooltip").to_string())
+                                .ghost()
+                                .small()
+                                .open(drive_open)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                        this.toggle_drive_menu(side, window, cx);
+                                    }),
+                                ),
+                        )
+                        .when_some(drive_popup, |this, popup| {
+                            this.child(deferred(
+                                anchored()
+                                    .anchor(Anchor::TopLeft)
+                                    .child(div().occlude().child(popup)),
+                            ))
+                        }),
+                )
+                .child(path_element)
                 .when(tab.is_filtered(), |this| {
                     this.child(div().text_color(muted_foreground).child(SharedString::from(
                         rust_i18n::t!("pane.filter.chip", query = tab.filter().query()).to_string(),
@@ -377,6 +422,7 @@ fn path_breadcrumb(
         .flex_1()
         .min_w_0()
         .overflow_hidden()
+        .text_body()
         .child(
             Breadcrumb::new()
                 .text_color(if active { foreground } else { muted_foreground })
@@ -451,6 +497,7 @@ fn column_header(
         .w_full()
         .px_2()
         .gap_2()
+        .text_body()
         .bg(colors.background)
         .border_b_1()
         .border_color(colors.border)
@@ -619,6 +666,7 @@ fn render_row(
         .w_full()
         .px_2()
         .gap_2()
+        .text_body()
         .bg(background)
         .text_color(foreground)
         .when(!state.cursor && !state.marked, |this| {
@@ -704,12 +752,14 @@ fn error_banner(
         .px_2()
         .py_1()
         .gap_2()
+        .text_body()
         .border_b_1()
         .border_color(border)
         .text_color(danger)
         .child(div().flex_1().min_w_0().child(SharedString::from(message)))
         .child(
             Button::new(SharedString::from(format!("retry-{}", side.index())))
+                .small()
                 .ghost()
                 .w(theme::button_width())
                 .label(rust_i18n::t!("common.retry").to_string())
@@ -735,6 +785,9 @@ pub(crate) fn error_message(error: &fm_fs::FsError) -> String {
             path = fm_fs::platform::display_path(path)
         )
         .to_string(),
+        FsError::NotText(path) => {
+            rust_i18n::t!("error.not_text", path = fm_fs::platform::display_path(path)).to_string()
+        }
         FsError::PermissionDenied(path) => rust_i18n::t!(
             "error.permission_denied",
             path = fm_fs::platform::display_path(path)
@@ -746,6 +799,9 @@ pub(crate) fn error_message(error: &fm_fs::FsError) -> String {
         )
         .to_string(),
         FsError::Canceled => rust_i18n::t!("error.canceled").to_string(),
+        FsError::Watch(message) => {
+            rust_i18n::t!("error.watch", message = message.clone()).to_string()
+        }
         FsError::Io { path, message } => rust_i18n::t!(
             "error.io",
             path = fm_fs::platform::display_path(path),

@@ -4,10 +4,64 @@
 //! копирование и перенос проверяют флаг отмены между файлами.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fm_core::{CancelToken, JobProgress};
 
 use crate::boundary::Boundary;
 use crate::error::FsError;
+
+/// Контекст длинной операции: отмена и прогресс.
+///
+/// Репортер вызывается на границах элементов, а не на каждом байте: этого
+/// достаточно для статусной строки и будущего диалога прогресса.
+pub struct OpContext<'a> {
+    cancel: &'a CancelToken,
+    report: &'a mut dyn FnMut(JobProgress),
+    progress: JobProgress,
+}
+
+impl<'a> OpContext<'a> {
+    pub fn new(cancel: &'a CancelToken, report: &'a mut dyn FnMut(JobProgress)) -> Self {
+        Self {
+            cancel,
+            report,
+            progress: JobProgress::default(),
+        }
+    }
+
+    pub fn check(&self) -> Result<(), FsError> {
+        if self.cancel.is_cancelled() {
+            Err(FsError::Canceled)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn cancel_token(&self) -> &CancelToken {
+        self.cancel
+    }
+
+    pub fn set_total(&mut self, total: usize) {
+        self.progress.items_total = Some(total as u64);
+        self.progress.bytes_total = None;
+        self.report();
+    }
+
+    pub fn begin_item(&mut self, path: &Path) {
+        self.progress.current = Some(crate::platform::display_path(path));
+        self.report();
+    }
+
+    pub fn finish_item(&mut self, bytes: u64) {
+        self.progress.item_done(bytes);
+        self.report();
+    }
+
+    pub fn report(&mut self) {
+        (self.report)(self.progress.clone());
+    }
+}
 
 /// Итог пакетной операции.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -80,33 +134,45 @@ pub fn copy(
     sources: &[PathBuf],
     target_dir: impl AsRef<Path>,
     policy: ConflictPolicy,
-    cancel: &AtomicBool,
+    cancel: &CancelToken,
 ) -> Result<OpOutcome, FsError> {
-    copy_impl(boundary, sources, target_dir, policy, cancel, |_| {})
+    let mut report = |_| {};
+    let mut context = OpContext::new(cancel, &mut report);
+    copy_with(boundary, sources, target_dir, policy, &mut context)
 }
 
-fn copy_impl(
+/// Копирование с прогрессом и отменой.
+pub fn copy_with(
     boundary: &Boundary,
     sources: &[PathBuf],
     target_dir: impl AsRef<Path>,
     policy: ConflictPolicy,
-    cancel: &AtomicBool,
-    mut before_source: impl FnMut(usize),
+    context: &mut OpContext<'_>,
 ) -> Result<OpOutcome, FsError> {
     let target_dir = boundary.directory(target_dir)?;
     let mut outcome = OpOutcome::default();
+    context.set_total(sources.len());
 
-    for (index, source) in sources.iter().enumerate() {
-        check_canceled(cancel)?;
-        before_source(index);
-        check_canceled(cancel)?;
+    for source in sources {
+        context.check()?;
         let source = boundary.existing(source)?;
+        context.begin_item(&source);
+        let before = outcome.bytes;
+
         let Some(destination) = destination_for(&target_dir, &source, policy)? else {
             outcome.skipped += 1;
+            context.finish_item(0);
             continue;
         };
         ensure_not_into_itself(&source, &destination)?;
-        copy_entry(boundary, &source, &destination, cancel, &mut outcome)?;
+        copy_entry(
+            boundary,
+            &source,
+            &destination,
+            context.cancel_token(),
+            &mut outcome,
+        )?;
+        context.finish_item(outcome.bytes.saturating_sub(before));
     }
 
     Ok(outcome)
@@ -118,16 +184,33 @@ pub fn move_entries(
     sources: &[PathBuf],
     target_dir: impl AsRef<Path>,
     policy: ConflictPolicy,
-    cancel: &AtomicBool,
+    cancel: &CancelToken,
+) -> Result<OpOutcome, FsError> {
+    let mut report = |_| {};
+    let mut context = OpContext::new(cancel, &mut report);
+    move_entries_with(boundary, sources, target_dir, policy, &mut context)
+}
+
+/// Перенос с прогрессом и отменой.
+pub fn move_entries_with(
+    boundary: &Boundary,
+    sources: &[PathBuf],
+    target_dir: impl AsRef<Path>,
+    policy: ConflictPolicy,
+    context: &mut OpContext<'_>,
 ) -> Result<OpOutcome, FsError> {
     let target_dir = boundary.directory(target_dir)?;
     let mut outcome = OpOutcome::default();
+    context.set_total(sources.len());
 
     for source in sources {
-        check_canceled(cancel)?;
+        context.check()?;
         let source = boundary.existing(source)?;
+        context.begin_item(&source);
+        let before = outcome.bytes;
         let Some(destination) = destination_for(&target_dir, &source, policy)? else {
             outcome.skipped += 1;
+            context.finish_item(0);
             continue;
         };
         ensure_not_into_itself(&source, &destination)?;
@@ -158,12 +241,19 @@ pub fn move_entries(
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
                     let mut copied = OpOutcome::default();
-                    copy_entry(boundary, &source, &destination, cancel, &mut copied)?;
+                    copy_entry(
+                        boundary,
+                        &source,
+                        &destination,
+                        context.cancel_token(),
+                        &mut copied,
+                    )?;
                     remove_one(&source)?;
                     outcome.add(copied);
                 }
                 Err(error) => return Err(FsError::io(&source, &error)),
             }
+            context.finish_item(outcome.bytes.saturating_sub(before));
             continue;
         }
 
@@ -171,12 +261,19 @@ pub fn move_entries(
             Ok(()) => record_metadata(&mut outcome, &metadata),
             Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
                 let mut copied = OpOutcome::default();
-                copy_entry(boundary, &source, &destination, cancel, &mut copied)?;
+                copy_entry(
+                    boundary,
+                    &source,
+                    &destination,
+                    context.cancel_token(),
+                    &mut copied,
+                )?;
                 remove_one(&source)?;
                 outcome.add(copied);
             }
             Err(error) => return Err(FsError::io(&source, &error)),
         }
+        context.finish_item(outcome.bytes.saturating_sub(before));
     }
 
     Ok(outcome)
@@ -202,10 +299,30 @@ pub fn find_conflicts(
 }
 
 /// Отправляет элементы в системную корзину.
-pub fn delete(boundary: &Boundary, paths: &[PathBuf]) -> Result<OpOutcome, FsError> {
+pub fn delete(
+    boundary: &Boundary,
+    paths: &[PathBuf],
+    cancel: &CancelToken,
+) -> Result<OpOutcome, FsError> {
+    let mut report = |_| {};
+    let mut context = OpContext::new(cancel, &mut report);
+    delete_with(boundary, paths, &mut context)
+}
+
+/// Удаление с прогрессом и отменой.
+pub fn delete_with(
+    boundary: &Boundary,
+    paths: &[PathBuf],
+    context: &mut OpContext<'_>,
+) -> Result<OpOutcome, FsError> {
     let mut outcome = OpOutcome::default();
+    context.set_total(paths.len());
+
     for path in paths {
+        context.check()?;
         let path = boundary.existing(path)?;
+        context.begin_item(&path);
+        let before = outcome.bytes;
         let metadata =
             std::fs::symlink_metadata(&path).map_err(|error| FsError::io(&path, &error))?;
         trash::delete(&path).map_err(|error| FsError::Io {
@@ -213,6 +330,7 @@ pub fn delete(boundary: &Boundary, paths: &[PathBuf]) -> Result<OpOutcome, FsErr
             message: error.to_string(),
         })?;
         record_metadata(&mut outcome, &metadata);
+        context.finish_item(outcome.bytes.saturating_sub(before));
     }
     Ok(outcome)
 }
@@ -227,22 +345,28 @@ pub fn write_text(
     contents: &str,
 ) -> Result<u64, FsError> {
     let path = boundary.existing(path)?;
+    write_bytes_at(&path, contents.as_bytes())?;
+    Ok(contents.len() as u64)
+}
+
+/// Атомарно пишет байты в существующий файл.
+pub(crate) fn write_bytes_at(path: &Path, contents: &[u8]) -> Result<(), FsError> {
     let Some(parent) = path.parent() else {
         return Err(FsError::Io {
-            path,
+            path: path.to_path_buf(),
             message: "file has no parent".to_string(),
         });
     };
     let temporary = temporary_path(parent);
     if let Err(error) = std::fs::write(&temporary, contents) {
         cleanup(&temporary);
-        return Err(FsError::io(&path, &error));
+        return Err(FsError::io(path, &error));
     }
-    if let Err(error) = replace_with(&temporary, &path) {
+    if let Err(error) = replace_with(&temporary, path) {
         cleanup(&temporary);
         return Err(error);
     }
-    Ok(contents.len() as u64)
+    Ok(())
 }
 
 /// Свободное имя в каталоге: `report (2).txt` при занятом `report.txt`.
@@ -342,7 +466,7 @@ fn copy_entry(
     boundary: &Boundary,
     source: &Path,
     destination: &Path,
-    cancel: &AtomicBool,
+    cancel: &CancelToken,
     outcome: &mut OpOutcome,
 ) -> Result<(), FsError> {
     let Some(parent) = destination.parent() else {
@@ -369,7 +493,7 @@ fn copy_one(
     boundary: &Boundary,
     source: &Path,
     destination: &Path,
-    cancel: &AtomicBool,
+    cancel: &CancelToken,
     outcome: &mut OpOutcome,
 ) -> Result<(), FsError> {
     check_canceled(cancel)?;
@@ -465,8 +589,8 @@ fn remove_one(path: &Path) -> Result<(), FsError> {
     }
 }
 
-fn check_canceled(cancel: &AtomicBool) -> Result<(), FsError> {
-    if cancel.load(Ordering::Relaxed) {
+fn check_canceled(cancel: &CancelToken) -> Result<(), FsError> {
+    if cancel.is_cancelled() {
         Err(FsError::Canceled)
     } else {
         Ok(())
@@ -521,18 +645,19 @@ mod tests {
         let target = temp.path.join("dst");
         fs::create_dir(&target).expect("target");
 
-        let cancel = AtomicBool::new(false);
-        let result = copy_impl(
+        let cancel = CancelToken::new();
+        let mut report = |progress: JobProgress| {
+            if progress.items_done == 1 {
+                cancel.cancel();
+            }
+        };
+        let mut context = OpContext::new(&cancel, &mut report);
+        let result = copy_with(
             &boundary,
             &[first, second],
             &target,
             ConflictPolicy::Rename,
-            &cancel,
-            |index| {
-                if index == 1 {
-                    cancel.store(true, Ordering::Relaxed);
-                }
-            },
+            &mut context,
         );
 
         assert!(matches!(result, Err(FsError::Canceled)));

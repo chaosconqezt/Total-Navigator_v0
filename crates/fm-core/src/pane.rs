@@ -5,22 +5,23 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::entry::{FileEntry, Filter, SortKey, SortSpec};
+pub use crate::source::{PaneSource, WatchTarget};
 
 /// Что делать с текущим элементом по Enter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Activation {
-    /// Войти в каталог (в том числе в «..»).
-    Navigate(PathBuf),
+    /// Перейти к другому источнику (каталог, «..», результат поиска).
+    Enter(PaneSource),
     /// Открыть файл.
     Open(PathBuf),
 }
 
-/// Одна вкладка панели: каталог, строки списка, курсор и отметки.
+/// Одна вкладка панели: источник, строки списка, курсор и отметки.
 ///
 /// `rows` — уже отфильтрованный и отсортированный срез `entries`; он живёт в
 /// `Rc`, чтобы вьюха могла отдать его в виртуализированный список без копии.
 pub struct PaneTab {
-    path: PathBuf,
+    source: PaneSource,
     boundary: PathBuf,
     entries: Vec<FileEntry>,
     rows: Rc<Vec<FileEntry>>,
@@ -30,7 +31,7 @@ pub struct PaneTab {
     sort: SortSpec,
     filter: Filter,
     show_hidden: bool,
-    history: Vec<PathBuf>,
+    history: Vec<PaneSource>,
     history_pos: usize,
 }
 
@@ -38,11 +39,11 @@ impl PaneTab {
     /// Создаёт вкладку в каталоге `path`; `boundary` — корень, выше которого
     /// панель не поднимается.
     pub fn new(path: impl Into<PathBuf>, boundary: impl Into<PathBuf>) -> Self {
-        let path = path.into();
+        let source = PaneSource::directory(path);
         let boundary = boundary.into();
         Self {
-            history: vec![path.clone()],
-            path,
+            history: vec![source.clone()],
+            source,
             boundary,
             entries: Vec::new(),
             rows: Rc::new(Vec::new()),
@@ -56,8 +57,24 @@ impl PaneTab {
         }
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// Источник строк: каталог, Branch View, результаты поиска или корзина.
+    pub fn source(&self) -> &PaneSource {
+        &self.source
+    }
+
+    /// Каталог на диске; у виртуальных источников его нет.
+    pub fn path(&self) -> Option<&Path> {
+        self.source.dir_path()
+    }
+
+    /// Подпись источника для шапки, когда путь не кликабельный.
+    pub fn display_path(&self) -> String {
+        self.source.display_path()
+    }
+
+    /// За чем следить watcher'ом. Для виртуальных списков — `None`.
+    pub fn watch_target(&self) -> Option<WatchTarget> {
+        self.source.watch_target()
     }
 
     pub fn boundary(&self) -> &Path {
@@ -132,12 +149,9 @@ impl PaneTab {
         }
     }
 
-    /// Имя каталога для подписи вкладки.
+    /// Имя источника для подписи вкладки.
     pub fn title(&self) -> String {
-        self.path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.path.display().to_string())
+        self.source.title()
     }
 
     pub fn history_len(&self) -> usize {
@@ -157,12 +171,15 @@ impl PaneTab {
     }
 
     pub fn can_go_up(&self) -> bool {
-        self.path != self.boundary && self.path.parent().is_some()
+        self.parent_target().is_some()
     }
 
-    /// Заменяет содержимое каталога и пересобирает видимые строки.
+    /// Заменяет содержимое источника и пересобирает видимые строки.
     pub fn set_entries(&mut self, mut entries: Vec<FileEntry>) {
-        if let Some(parent) = self.parent_target() {
+        if let Some(parent) = self
+            .parent_target()
+            .and_then(|source| source.dir_path().map(Path::to_path_buf))
+        {
             entries.push(FileEntry::parent(parent));
         }
         self.entries = entries;
@@ -172,48 +189,56 @@ impl PaneTab {
     /// Переход в каталог с записью в историю. Возвращает новый путь.
     pub fn enter(&mut self, path: impl Into<PathBuf>) -> PathBuf {
         let path = path.into();
-        self.history.truncate(self.history_pos + 1);
-        if self.history.last() != Some(&path) {
-            self.history.push(path.clone());
-        }
-        self.history_pos = self.history.len() - 1;
-        self.reset_to(path)
+        self.enter_source(PaneSource::directory(path.clone()));
+        path
     }
 
-    /// Назад по истории. Возвращает путь, который нужно прочитать.
-    pub fn go_back(&mut self) -> Option<PathBuf> {
+    /// Переход к произвольному источнику с записью в историю.
+    pub fn enter_source(&mut self, source: PaneSource) -> PaneSource {
+        self.history.truncate(self.history_pos + 1);
+        if self.history.last() != Some(&source) {
+            self.history.push(source.clone());
+        }
+        self.history_pos = self.history.len() - 1;
+        self.reset_to(source)
+    }
+
+    /// Назад по истории. Возвращает источник, который нужно открыть.
+    pub fn go_back(&mut self) -> Option<PaneSource> {
         if !self.can_go_back() {
             return None;
         }
         self.history_pos -= 1;
-        let path = self.history[self.history_pos].clone();
-        Some(self.reset_to(path))
+        let source = self.history[self.history_pos].clone();
+        Some(self.reset_to(source))
     }
 
     /// Вперёд по истории.
-    pub fn go_forward(&mut self) -> Option<PathBuf> {
+    pub fn go_forward(&mut self) -> Option<PaneSource> {
         if !self.can_go_forward() {
             return None;
         }
         self.history_pos += 1;
-        let path = self.history[self.history_pos].clone();
-        Some(self.reset_to(path))
+        let source = self.history[self.history_pos].clone();
+        Some(self.reset_to(source))
     }
 
-    /// Подъём в родительский каталог. Возвращает путь, который нужно прочитать.
-    pub fn go_up(&mut self) -> Option<PathBuf> {
+    /// Подъём в родительский каталог. Возвращает источник, который нужно открыть.
+    pub fn go_up(&mut self) -> Option<PaneSource> {
         let parent = self.parent_target()?;
-        Some(self.enter(parent))
+        Some(self.enter_source(parent))
     }
 
     /// Что делать с текущей строкой по Enter.
     pub fn activate_current(&self) -> Option<Activation> {
         let entry = self.current()?;
         if entry.is_parent() {
-            return self.parent_target().map(Activation::Navigate);
+            return self.parent_target().map(Activation::Enter);
         }
         if entry.is_dir() {
-            Some(Activation::Navigate(entry.path().to_path_buf()))
+            Some(Activation::Enter(PaneSource::directory(
+                entry.path().to_path_buf(),
+            )))
         } else {
             Some(Activation::Open(entry.path().to_path_buf()))
         }
@@ -359,22 +384,24 @@ impl PaneTab {
         self.rebuild();
     }
 
-    fn parent_target(&self) -> Option<PathBuf> {
-        if !self.can_go_up() {
+    fn parent_target(&self) -> Option<PaneSource> {
+        let path = self.source.dir_path()?;
+        if path == self.boundary {
             return None;
         }
-        self.path.parent().map(Path::to_path_buf)
+        path.parent()
+            .map(|parent| PaneSource::Directory(parent.to_path_buf()))
     }
 
-    fn reset_to(&mut self, path: PathBuf) -> PathBuf {
-        self.path = path.clone();
+    fn reset_to(&mut self, source: PaneSource) -> PaneSource {
+        self.source = source.clone();
         self.entries.clear();
         self.rows = Rc::new(Vec::new());
         self.cursor = 0;
         self.anchor = None;
         self.marked = Rc::new(BTreeSet::new());
         self.filter.clear();
-        path
+        source
     }
 
     fn mark_range_to_cursor(&mut self) {

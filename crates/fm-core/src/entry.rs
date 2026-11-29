@@ -4,6 +4,19 @@ use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+/// Позиция попадания поиска внутри файла (1-based, как в редакторе).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EntryLocation {
+    pub line: usize,
+    pub column: usize,
+}
+
+impl EntryLocation {
+    pub fn new(line: usize, column: usize) -> Self {
+        Self { line, column }
+    }
+}
+
 /// Имя синтетической строки «..», которая ведёт в родительский каталог.
 pub const PARENT_NAME: &str = "..";
 
@@ -38,6 +51,10 @@ pub struct FileEntry {
     readonly: bool,
     /// Симлинк или junction, ведущий на каталог: для навигации это каталог.
     dir_target: bool,
+    /// Путь относительно корня источника: для Branch View и результатов поиска.
+    relative: Option<PathBuf>,
+    /// Строка и столбец попадания поиска.
+    location: Option<EntryLocation>,
 }
 
 impl FileEntry {
@@ -58,6 +75,8 @@ impl FileEntry {
             hidden: false,
             readonly: false,
             dir_target: false,
+            relative: None,
+            location: None,
         }
     }
 
@@ -79,6 +98,18 @@ impl FileEntry {
     /// Помечает ссылку или junction, ведущие на каталог.
     pub fn with_dir_target(mut self, dir_target: bool) -> Self {
         self.dir_target = dir_target;
+        self
+    }
+
+    /// Задаёт путь относительно корня виртуального источника.
+    pub fn with_relative(mut self, relative: impl Into<PathBuf>) -> Self {
+        self.relative = Some(relative.into());
+        self
+    }
+
+    /// Задаёт позицию попадания поиска.
+    pub fn with_location(mut self, location: EntryLocation) -> Self {
+        self.location = Some(location);
         self
     }
 
@@ -117,6 +148,16 @@ impl FileEntry {
 
     pub fn is_readonly(&self) -> bool {
         self.readonly
+    }
+
+    /// Путь относительно корня Branch View или поиска.
+    pub fn relative(&self) -> Option<&Path> {
+        self.relative.as_deref()
+    }
+
+    /// Строка и столбец попадания поиска.
+    pub fn location(&self) -> Option<EntryLocation> {
+        self.location
     }
 
     /// Строка «..», а не реальный элемент каталога.

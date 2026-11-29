@@ -98,19 +98,28 @@ fn main() {
     let cli = CliArgs::parse(std::env::args().skip(1));
     let config = load_config(&cli);
 
+    let locale = config.ui.locale.clone();
+    let sandbox_enabled = cli.sandbox.unwrap_or(config.sandbox.enabled);
+    // В песочнице попап показывает только её корень, поэтому тома не нужны:
+    // перечисление дисков до открытия окна может задеть отключённую сетевую шару.
+    let drives = if sandbox_enabled {
+        Vec::new()
+    } else {
+        fm_fs::drives()
+    };
+
     let options = StartOptions {
         sandbox_root: cli
             .root
             .clone()
             .or_else(|| config.sandbox.root.clone())
             .unwrap_or_else(fm_fs::default_root),
-        sandbox_enabled: cli.sandbox.unwrap_or(config.sandbox.enabled),
+        sandbox_enabled,
         start_path: cli.start.clone().or_else(|| config.ui.start_path.clone()),
         show_hidden: config.ui.show_hidden,
+        drives,
         keys: config.keys.clone(),
     };
-    let locale = config.ui.locale.clone();
-
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
@@ -123,7 +132,9 @@ fn main() {
             let options = options.clone();
             let result = gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
                 window.set_window_title("Total Navigator");
-                fm_ui::theme::install(window, cx);
+                if let Err(error) = fm_ui::theme::install(window, cx) {
+                    eprintln!("failed to install the theme: {error}");
+                }
                 cx.new(|cx| TotalNavigator::new(window, cx, options.clone()))
             });
 

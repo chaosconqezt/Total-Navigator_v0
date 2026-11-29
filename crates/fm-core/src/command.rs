@@ -25,6 +25,8 @@ pub enum Command {
     Back,
     Forward,
     SwitchPane,
+    DriveLeft,
+    DriveRight,
 
     ToggleMark,
     MarkAll,
@@ -55,6 +57,7 @@ pub enum Command {
     Edit,
 
     ShowShowcase,
+    CommandPalette,
     CloseShowcase,
     Quit,
 }
@@ -78,6 +81,8 @@ impl Command {
         Self::Back,
         Self::Forward,
         Self::SwitchPane,
+        Self::DriveLeft,
+        Self::DriveRight,
         Self::ToggleMark,
         Self::MarkAll,
         Self::ClearMarks,
@@ -102,6 +107,7 @@ impl Command {
         Self::View,
         Self::Edit,
         Self::ShowShowcase,
+        Self::CommandPalette,
         Self::CloseShowcase,
         Self::Quit,
     ];
@@ -125,6 +131,8 @@ impl Command {
             Self::Back => "back",
             Self::Forward => "forward",
             Self::SwitchPane => "switch_pane",
+            Self::DriveLeft => "drive_left",
+            Self::DriveRight => "drive_right",
             Self::ToggleMark => "toggle_mark",
             Self::MarkAll => "mark_all",
             Self::ClearMarks => "clear_marks",
@@ -149,6 +157,7 @@ impl Command {
             Self::View => "view",
             Self::Edit => "edit",
             Self::ShowShowcase => "show_showcase",
+            Self::CommandPalette => "command_palette",
             Self::CloseShowcase => "close_showcase",
             Self::Quit => "quit",
         }
@@ -195,6 +204,8 @@ mod tests {
             Command::Back,
             Command::Forward,
             Command::SwitchPane,
+            Command::DriveLeft,
+            Command::DriveRight,
             Command::ToggleMark,
             Command::MarkAll,
             Command::ClearMarks,
@@ -219,6 +230,7 @@ mod tests {
             Command::View,
             Command::Edit,
             Command::ShowShowcase,
+            Command::CommandPalette,
             Command::CloseShowcase,
             Command::Quit,
         ];

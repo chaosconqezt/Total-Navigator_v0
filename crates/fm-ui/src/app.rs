@@ -1,42 +1,48 @@
 //! Главный RootView: две панели, верхняя, статусная и нижняя строки, роутинг шорткатов.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use fm_core::command::Command;
-use fm_core::entry::{SortKey, validate_name};
-use fm_core::pane::Activation;
+use fm_core::entry::{SortKey, SortOrder, format_size, validate_name};
+use fm_core::pane::{Activation, PaneSource};
 use fm_core::state::{AppState, PaneSide};
-use fm_fs::ops::{self, ConflictPolicy, OpOutcome};
+use fm_core::{JobHandle, JobKind, JobLane, JobProgress, JobSnapshot, JobStatus};
+use fm_fs::ops::{self, ConflictPolicy, OpContext, OpOutcome};
 use fm_fs::{Boundary, FsError, Sandbox, ScanResult};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::command::{Command as CommandPalette, CommandItem, CommandState};
 use gpui_kit::component::dialog::DialogFooter;
-use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
-use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::component::{Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _,
-    IntoElement, KeyBinding, ParentElement as _, Render, ScrollStrategy, Styled as _, Subscription,
-    UniformListScrollHandle, WeakEntity, Window, actions, div,
+    AnyWindowHandle, AppContext as _, Bounds, Context, DismissEvent, Entity, FocusHandle,
+    Focusable as _, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render,
+    ScrollStrategy, Styled as _, Subscription, UniformListScrollHandle, WeakEntity, Window,
+    WindowBounds, WindowOptions, actions, div, size,
 };
 
 use crate::showcase::Showcase;
 use crate::theme;
+use crate::theme::TextToken as _;
 use crate::views;
 use crate::views::dialogs;
-use crate::views::editor::Editor;
+use crate::views::drive_menu::DriveChoice;
+use crate::views::editor::{EDITOR_CONTEXT, EditorWindow};
+use crate::views::menu_bar::{MenuState, TopMenu};
 use crate::views::pane_view::error_message;
+use crate::views::viewer::{VIEWER_CONTEXT, ViewerWindow};
 
 /// Контекст клавиатуры всего окна.
 pub(crate) const KEY_CONTEXT: &str = "TotalNavigator";
 
-/// Контекст, пока открыт просмотрщик или редактор: навигация панелей выключена.
+/// Контекст, пока открыт showcase: навигация панелей выключена.
 pub(crate) const KEY_CONTEXT_OVERLAY: &str = "TotalNavigatorOverlay";
 
 actions!(
@@ -58,6 +64,8 @@ actions!(
         GoBack,
         GoForward,
         SwitchPane,
+        DriveLeft,
+        DriveRight,
         ToggleMark,
         CalculateSize,
         CalculateAllSizes,
@@ -82,6 +90,12 @@ actions!(
         ToggleHidden,
         Edit,
         SaveEditor,
+        GoToLine,
+        CloseEditorWindow,
+        CloseViewerWindow,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
         InvertMarks,
         ToggleShowcase,
         CloseShowcase,
@@ -103,7 +117,9 @@ pub struct TotalNavigator {
     loading: [bool; 2],
     error: [Option<FsError>; 2],
     generation: [u64; 2],
-    busy: Option<BusyOp>,
+    active_job: Option<JobHandle>,
+    background_jobs: Vec<JobHandle>,
+    pending_jobs: VecDeque<PendingJob>,
     notice: Option<Notice>,
     pending_select: [Option<String>; 2],
     disk_free: [Option<u64>; 2],
@@ -113,31 +129,46 @@ pub struct TotalNavigator {
     filter: Entity<InputState>,
     filter_visible: bool,
     _filter_subscription: Subscription,
-    viewer: Option<Viewer>,
-    viewer_scroll: UniformListScrollHandle,
-    viewer_generation: u64,
-    editor: Option<Editor>,
-    editor_generation: u64,
-    _editor_subscription: Option<Subscription>,
+    viewers: Vec<OpenViewer>,
+    editors: Vec<OpenEditor>,
     command_palette: Entity<CommandState>,
+    drive_menu: Option<PaneSide>,
+    drive_popup: Option<Entity<PopupMenu>>,
+    _drive_subscription: Option<Subscription>,
+    open_menu: Option<TopMenu>,
+    menu_popup: Option<Entity<PopupMenu>>,
+    _menu_subscription: Option<Subscription>,
+    watcher: Option<fm_fs::watcher::DirectoryWatcher>,
+    watcher_failed: Option<PathBuf>,
+    _theme_subscription: Option<Subscription>,
 }
 
-/// Открытый просмотрщик текста.
-pub(crate) struct Viewer {
-    pub(crate) title: String,
-    pub(crate) lines: Rc<Vec<String>>,
-    pub(crate) size: u64,
-    pub(crate) truncated: bool,
-    pub(crate) loading: bool,
-    pub(crate) error: Option<FsError>,
+/// Независимое окно просмотрщика, открытое из панели.
+struct OpenViewer {
+    path: PathBuf,
+    window: AnyWindowHandle,
+    view: Entity<ViewerWindow>,
 }
 
-/// Длительная операция, которую можно отменить.
-struct BusyOp {
+/// Независимое окно редактора, открытое из панели.
+struct OpenEditor {
+    path: PathBuf,
+    window: AnyWindowHandle,
+    view: Entity<EditorWindow>,
+}
+
+/// Длительная операция, ожидающая своей очереди.
+struct PendingJob {
+    kind: JobKind,
     label: String,
-    cancel: Arc<AtomicBool>,
-    cancellable: bool,
+    operation: JobOperation,
 }
+
+type JobOperation = Box<
+    dyn for<'a> FnOnce(&Boundary, &mut OpContext<'a>) -> Result<OpOutcome, FsError>
+        + Send
+        + 'static,
+>;
 
 /// Результат последней операции для статусной строки.
 struct Notice {
@@ -156,6 +187,8 @@ pub struct StartOptions {
     pub start_path: Option<PathBuf>,
     /// Показывать скрытые файлы при старте.
     pub show_hidden: bool,
+    /// Тома, перечисленные до открытия окна (`Alt+F1`/`Alt+F2`).
+    pub drives: Vec<fm_fs::Drive>,
     /// Привязки команд к клавишам из конфига.
     pub keys: Vec<fm_core::config::KeyBindingSpec>,
 }
@@ -166,6 +199,7 @@ impl Default for StartOptions {
             sandbox_enabled: true,
             start_path: None,
             show_hidden: true,
+            drives: Vec::new(),
             keys: fm_core::config::default_bindings(),
         }
     }
@@ -243,8 +277,17 @@ impl TotalNavigator {
         bindings.extend([
             KeyBinding::new("ctrl-k", ToggleCommandPalette, Some(KEY_CONTEXT)),
             KeyBinding::new("ctrl-k", ToggleCommandPalette, Some(KEY_CONTEXT_OVERLAY)),
-            KeyBinding::new("ctrl-s", SaveEditor, Some(KEY_CONTEXT)),
-            KeyBinding::new("ctrl-s", SaveEditor, Some(KEY_CONTEXT_OVERLAY)),
+            KeyBinding::new("ctrl-s", SaveEditor, Some(EDITOR_CONTEXT)),
+            KeyBinding::new("ctrl-g", GoToLine, Some(EDITOR_CONTEXT)),
+            KeyBinding::new("ctrl-w", CloseEditorWindow, Some(EDITOR_CONTEXT)),
+            KeyBinding::new("escape", CloseViewerWindow, Some(VIEWER_CONTEXT)),
+            KeyBinding::new("ctrl-w", CloseViewerWindow, Some(VIEWER_CONTEXT)),
+            KeyBinding::new("ctrl-=", ZoomIn, Some(EDITOR_CONTEXT)),
+            KeyBinding::new("ctrl-shift-=", ZoomIn, Some(EDITOR_CONTEXT)),
+            KeyBinding::new("ctrl-+", ZoomIn, Some(EDITOR_CONTEXT)),
+            KeyBinding::new("ctrl--", ZoomOut, Some(EDITOR_CONTEXT)),
+            KeyBinding::new("ctrl-0", ZoomReset, Some(EDITOR_CONTEXT)),
+            KeyBinding::new("ctrl-w", CloseShowcase, Some(KEY_CONTEXT_OVERLAY)),
             KeyBinding::new("space", CalculateSize, Some(KEY_CONTEXT)),
             KeyBinding::new("alt-shift-enter", CalculateAllSizes, Some(KEY_CONTEXT)),
         ]);
@@ -252,6 +295,18 @@ impl TotalNavigator {
 
         cx.defer_in(window, |this, window, cx| {
             window.focus(&this.focus_handle, cx);
+        });
+
+        // Следуем за системным оформлением: семья теперь имеет светлую
+        // половину, и окно не должно оставаться светлым при тёмной ОС.
+        let theme_subscription = gpui_kit_theme::embedded_documents().ok().map(|documents| {
+            gpui_kit_theme::watch(
+                gpui_kit_theme::ThemePreference::System,
+                documents,
+                gpui_kit_theme::Overrides::default(),
+                &*window,
+                &mut *cx,
+            )
         });
 
         let mut this = Self {
@@ -269,7 +324,9 @@ impl TotalNavigator {
             loading: [false; 2],
             error: [None, None],
             generation: [0; 2],
-            busy: None,
+            active_job: None,
+            background_jobs: Vec::new(),
+            pending_jobs: VecDeque::new(),
             notice: None,
             pending_select: [None, None],
             disk_free: [None, None],
@@ -279,13 +336,18 @@ impl TotalNavigator {
             filter,
             filter_visible: false,
             _filter_subscription: filter_subscription,
-            viewer: None,
-            viewer_scroll: UniformListScrollHandle::new(),
-            viewer_generation: 0,
-            editor: None,
-            editor_generation: 0,
-            _editor_subscription: None,
+            viewers: Vec::new(),
+            editors: Vec::new(),
             command_palette,
+            drive_menu: None,
+            drive_popup: None,
+            _drive_subscription: None,
+            open_menu: None,
+            menu_popup: None,
+            _menu_subscription: None,
+            watcher: None,
+            watcher_failed: None,
+            _theme_subscription: theme_subscription,
         };
 
         for side in [PaneSide::Left, PaneSide::Right] {
@@ -299,6 +361,31 @@ impl TotalNavigator {
             this.reload(PaneSide::Left, cx);
             this.reload(PaneSide::Right, cx);
         }
+        this.refresh_watcher(cx);
+
+        // Watcher только взводит флаг; окно раз в 250 мс снимает его и
+        // перечитывает активную панель. Пакетная запись сотни файлов даёт
+        // одно обновление, а пауза не даёт двум сканам идти одновременно.
+        let poll = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    let side = this.state.active();
+                    if this.loading[side.index()] || this.active_job.is_some() {
+                        return;
+                    }
+                    if this.watcher_take_dirty() {
+                        this.reload(side, cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        poll.detach();
 
         this
     }
@@ -348,21 +435,9 @@ impl TotalNavigator {
         &self.filter
     }
 
-    pub(crate) fn viewer(&self) -> Option<&Viewer> {
-        self.viewer.as_ref()
-    }
-
-    pub(crate) fn viewer_scroll(&self) -> &UniformListScrollHandle {
-        &self.viewer_scroll
-    }
-
-    pub(crate) fn editor(&self) -> Option<&Editor> {
-        self.editor.as_ref()
-    }
-
-    /// Открыт просмотрщик или редактор: список панелей не получает навигацию.
+    /// Открыт showcase: панели не получают навигацию.
     pub(crate) fn overlay_open(&self) -> bool {
-        self.editor.is_some() || self.viewer.is_some()
+        self.showcase_open
     }
 
     pub(crate) fn startup_error(&self) -> Option<&FsError> {
@@ -383,7 +458,11 @@ impl TotalNavigator {
 
     fn refresh_disk_free(&mut self, side: PaneSide, cx: &mut Context<Self>) {
         let index = side.index();
-        let path = self.state.pane(side).tab().path().to_path_buf();
+        let Some(path) = self.state.pane(side).tab().path().map(Path::to_path_buf) else {
+            self.disk_free[index] = None;
+            cx.notify();
+            return;
+        };
         let generation = self.disk_generation[index].wrapping_add(1);
         self.disk_generation[index] = generation;
 
@@ -404,17 +483,327 @@ impl TotalNavigator {
     fn switch_active(&mut self, cx: &mut Context<Self>) {
         self.state.toggle_active();
         let side = self.state.active();
+        self.refresh_watcher(cx);
         self.refresh_disk_free(side, cx);
         cx.notify();
     }
 
+    /// Панель, для которой открыт попап дисков.
+    pub(crate) fn drive_menu_side(&self) -> Option<PaneSide> {
+        self.drive_menu
+    }
+
+    /// Готовый попап дисков для отрисовки в шапке панели.
+    pub(crate) fn drive_popup(&self) -> Option<Entity<PopupMenu>> {
+        self.drive_popup.clone()
+    }
+
+    /// Открывает или закрывает попап дисков для `side`.
+    pub(crate) fn toggle_drive_menu(
+        &mut self,
+        side: PaneSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        if self.drive_menu == Some(side) {
+            self.close_drive_menu(window, cx);
+            return;
+        }
+        self.drive_menu = Some(side);
+        self.drive_popup = None;
+        self._drive_subscription = None;
+        self.build_drive_popup(side, window, cx);
+        cx.notify();
+    }
+
+    fn build_drive_popup(&mut self, side: PaneSide, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        let choices = self.drive_choices();
+        let popup = PopupMenu::build(window, cx, move |popup, _window, _cx| {
+            let mut popup = popup;
+            for choice in choices {
+                let path = choice.path;
+                let label = choice.label;
+                let detail = choice.detail;
+                let item = PopupMenuItem::element(move |_window, cx| {
+                    views::drive_menu::row(&label, &detail, cx)
+                });
+                let item = if choice.enabled {
+                    let weak = weak.clone();
+                    item.on_click(move |_event, window, cx| {
+                        let path = path.clone();
+                        let _ = weak.update(cx, |this, cx| this.pick_drive(side, path, window, cx));
+                    })
+                } else {
+                    item.disabled(true)
+                };
+                popup = popup.item(item);
+            }
+            popup
+        });
+        popup.focus_handle(cx).focus(window, cx);
+        self._drive_subscription = Some(cx.subscribe_in(
+            &popup,
+            window,
+            |this, _, _: &DismissEvent, window, cx| this.close_drive_menu(window, cx),
+        ));
+        self.drive_popup = Some(popup);
+    }
+
+    fn drive_choices(&self) -> Vec<DriveChoice> {
+        if let Some(root) = self.boundary.as_ref().and_then(Boundary::root) {
+            return vec![DriveChoice {
+                path: root.to_path_buf(),
+                label: rust_i18n::t!("pane.drives.sandbox").to_string(),
+                detail: fm_fs::platform::display_path(root),
+                enabled: true,
+            }];
+        }
+
+        self.options
+            .drives
+            .iter()
+            .map(|drive| {
+                let mut parts = Vec::new();
+                if drive.removable {
+                    parts.push(rust_i18n::t!("pane.drives.removable").to_string());
+                }
+                if !drive.label.is_empty() {
+                    parts.push(drive.label.clone());
+                }
+                parts.push(
+                    rust_i18n::t!("pane.drives.free", size = format_size(drive.available))
+                        .to_string(),
+                );
+                DriveChoice {
+                    path: drive.mount.clone(),
+                    label: fm_fs::platform::display_path(&drive.mount),
+                    detail: parts.join(" · "),
+                    enabled: true,
+                }
+            })
+            .collect()
+    }
+
+    fn pick_drive(
+        &mut self,
+        side: PaneSide,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drive_menu = None;
+        self.drive_popup = None;
+        self._drive_subscription = None;
+        self.state.set_active(side);
+        self.navigate(side, path, cx);
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_drive_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let popup_focused = self
+            .drive_popup
+            .as_ref()
+            .is_some_and(|popup| popup.read(cx).focus_handle(cx).contains_focused(window, cx));
+        self.drive_menu = None;
+        self.drive_popup = None;
+        self._drive_subscription = None;
+        if popup_focused {
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Заголовок открытого меню (для отрисовки полосы).
+    pub(crate) fn menu_open(&self) -> Option<TopMenu> {
+        self.open_menu
+    }
+
+    /// Готовый попап открытого меню.
+    pub(crate) fn menu_popup(&self) -> Option<Entity<PopupMenu>> {
+        self.menu_popup.clone()
+    }
+
+    /// Открывает или закрывает меню.
+    pub(crate) fn toggle_menu(
+        &mut self,
+        menu: TopMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        if self.open_menu == Some(menu) {
+            self.close_menu(window, cx);
+            return;
+        }
+        self.open_menu = Some(menu);
+        self.menu_popup = None;
+        self._menu_subscription = None;
+        self.build_menu_popup(menu, window, cx);
+        cx.notify();
+    }
+
+    /// Переключение меню по наведению на соседний заголовок, как в Windows.
+    pub(crate) fn menu_hovered(
+        &mut self,
+        menu: TopMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.open_menu.is_some_and(|open| open != menu) {
+            self.toggle_menu(menu, window, cx);
+        }
+    }
+
+    fn build_menu_popup(&mut self, menu: TopMenu, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.menu_state();
+        let weak = cx.entity().downgrade();
+        let popup = views::menu_bar::build(menu, state, weak, window, cx);
+        popup.focus_handle(cx).focus(window, cx);
+        self._menu_subscription = Some(cx.subscribe_in(
+            &popup,
+            window,
+            |this, _, _: &DismissEvent, window, cx| this.close_menu(window, cx),
+        ));
+        self.menu_popup = Some(popup);
+    }
+
+    fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let popup_focused = self
+            .menu_popup
+            .as_ref()
+            .is_some_and(|popup| popup.read(cx).focus_handle(cx).contains_focused(window, cx));
+        self.open_menu = None;
+        self.menu_popup = None;
+        self._menu_subscription = None;
+        if popup_focused {
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Состояние панели, по которому меню гасит недоступные пункты и ставит галочки.
+    fn menu_state(&self) -> MenuState {
+        let side = self.state.active();
+        let tab = self.state.pane(side).tab();
+        let current = tab.current();
+        let has_current = current.is_some_and(|entry| !entry.is_parent());
+        let is_file = current.is_some_and(|entry| !entry.is_parent() && !entry.is_dir());
+        let sort = tab.sort();
+        MenuState {
+            can_activate: current.is_some(),
+            can_go_back: tab.can_go_back(),
+            can_go_forward: tab.can_go_forward(),
+            can_go_up: tab.can_go_up(),
+            can_rename: has_current,
+            can_delete: has_current || !tab.marked().is_empty(),
+            can_view: is_file,
+            can_edit: is_file,
+            can_transfer: (has_current || !tab.marked().is_empty())
+                && self.state.target_dir().is_some(),
+            can_mark: has_current,
+            can_mark_all: tab.rows().iter().any(|entry| !entry.is_parent()),
+            has_marks: !tab.marked().is_empty(),
+            tabs: self.state.pane(side).tabs().len(),
+            show_hidden: tab.is_showing_hidden(),
+            sort_key: sort.key(),
+            sort_ascending: sort.order() == SortOrder::Ascending,
+            can_filter: true,
+        }
+    }
+
+    /// Пункт меню: закрыть попап и выполнить ту же команду, что и клавиша.
+    pub(crate) fn run_menu_command(
+        &mut self,
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_menu(window, cx);
+        self.run_command(command, window, cx);
+    }
+
+    /// Переключает watcher на текущий источник активной панели.
+    fn refresh_watcher(&mut self, cx: &mut Context<Self>) {
+        if self.startup_error.is_some() {
+            return;
+        }
+        let side = self.state.active();
+        let target = self.state.pane(side).tab().watch_target();
+
+        if self.watcher.is_none() {
+            if target.is_none() {
+                return;
+            }
+            match fm_fs::watcher::DirectoryWatcher::new() {
+                Ok(watcher) => self.watcher = Some(watcher),
+                Err(error) => {
+                    let path = target
+                        .as_ref()
+                        .map(|target| target.path.clone())
+                        .unwrap_or_default();
+                    self.note_watcher_error(path, &error, cx);
+                    return;
+                }
+            }
+        }
+
+        let result = self
+            .watcher
+            .as_mut()
+            .map(|watcher| watcher.watch(target.as_ref()));
+        match result {
+            Some(Ok(())) => self.watcher_failed = None,
+            Some(Err(error)) => {
+                let path = target
+                    .as_ref()
+                    .map(|target| target.path.clone())
+                    .unwrap_or_default();
+                self.watcher = None;
+                self.note_watcher_error(path, &error, cx);
+            }
+            None => {}
+        }
+    }
+
+    /// Один раз на путь сообщает, что автообновление недоступно.
+    fn note_watcher_error(&mut self, path: PathBuf, error: &FsError, cx: &mut Context<Self>) {
+        if self.watcher_failed.as_deref() == Some(path.as_path()) {
+            return;
+        }
+        self.watcher_failed = Some(path);
+        self.set_notice(
+            rust_i18n::t!("error.watch", message = error.to_string()).to_string(),
+            true,
+            cx,
+        );
+    }
+
+    fn watcher_take_dirty(&self) -> bool {
+        self.watcher
+            .as_ref()
+            .is_some_and(|watcher| watcher.take_dirty())
+    }
+
     /// Перечитывает текущий каталог панели в фоне.
     pub(crate) fn reload(&mut self, side: PaneSide, cx: &mut Context<Self>) {
+        self.refresh_watcher(cx);
         self.refresh_disk_free(side, cx);
         let Some(boundary) = self.boundary.clone() else {
             return;
         };
-        let path = self.state.pane(side).tab().path().to_path_buf();
+        let Some(path) = self.state.pane(side).tab().path().map(Path::to_path_buf) else {
+            self.loading[side.index()] = false;
+            self.error[side.index()] = None;
+            cx.notify();
+            return;
+        };
         let generation = self.next_generation(side);
         self.loading[side.index()] = true;
         self.error[side.index()] = None;
@@ -474,7 +863,17 @@ impl TotalNavigator {
 
     /// Переход в каталог активной панели.
     pub(crate) fn navigate(&mut self, side: PaneSide, path: PathBuf, cx: &mut Context<Self>) {
-        self.state.pane_mut(side).tab_mut().enter(path);
+        self.navigate_source(side, PaneSource::directory(path), cx);
+    }
+
+    /// Переход к произвольному источнику (каталог, Branch, поиск, корзина).
+    pub(crate) fn navigate_source(
+        &mut self,
+        side: PaneSide,
+        source: PaneSource,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.pane_mut(side).tab_mut().enter_source(source);
         self.reload(side, cx);
     }
 
@@ -513,11 +912,24 @@ impl TotalNavigator {
 
     fn spawn_dir_size(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let task_path = path.clone();
+        let job = JobHandle::new(
+            JobKind::Measure,
+            JobLane::Background,
+            rust_i18n::t!("pane.size_calculating").to_string(),
+        );
+        job.set_status(JobStatus::Running);
+        let job_id = job.id();
+        self.background_jobs.push(job.clone());
         let task = cx.background_spawn(async move { fm_fs::directory_size(&task_path) });
 
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
+                job.set_status(match &result {
+                    Ok(_) => JobStatus::Done,
+                    Err(_) => JobStatus::Failed,
+                });
+                this.background_jobs.retain(|job| job.id() != job_id);
                 Rc::make_mut(&mut this.dir_size_pending).remove(&path);
                 if let Ok(size) = result {
                     Rc::make_mut(&mut this.dir_sizes).insert(path.clone(), size);
@@ -554,7 +966,7 @@ impl TotalNavigator {
         let side = self.state.active();
         let activation = self.state.pane(side).tab().activate_current();
         match activation {
-            Some(Activation::Navigate(path)) => self.navigate(side, path, cx),
+            Some(Activation::Enter(source)) => self.navigate_source(side, source, cx),
             Some(Activation::Open(path)) => {
                 if let Err(error) = fm_fs::platform::open_path(&path) {
                     window.push_notification(error_message(&error), cx);
@@ -650,6 +1062,24 @@ impl TotalNavigator {
                 self.reload(side, cx);
             }
             Command::SwitchPane => self.switch_active(cx),
+            Command::DriveLeft => self.toggle_drive_menu(PaneSide::Left, window, cx),
+            Command::DriveRight => self.toggle_drive_menu(PaneSide::Right, window, cx),
+            Command::Back => self.go_back(cx),
+            Command::Forward => self.go_forward(cx),
+            Command::ToggleMark => self.toggle_mark(cx),
+            Command::MarkAll => self.mark_all(cx),
+            Command::ClearMarks => self.clear_marks(cx),
+            Command::InvertMarks => self.invert_marks(cx),
+            Command::NewTab => self.new_tab(cx),
+            Command::CloseTab => self.close_active_tab(cx),
+            Command::NextTab => self.next_tab(cx),
+            Command::PreviousTab => self.previous_tab(cx),
+            Command::SortByName => self.sort_by(SortKey::Name, cx),
+            Command::SortBySize => self.sort_by(SortKey::Size, cx),
+            Command::SortByModified => self.sort_by(SortKey::Modified, cx),
+            Command::SortByKind => self.sort_by(SortKey::Kind, cx),
+            Command::FocusFilter => self.focus_filter(window, cx),
+            Command::CommandPalette => self.open_command_palette(window, cx),
             Command::Rename => self.open_rename(window, cx),
             Command::Copy => self.open_transfer(false, window, cx),
             Command::Move => self.open_transfer(true, window, cx),
@@ -717,7 +1147,7 @@ impl TotalNavigator {
             let placeholder = rust_i18n::t!("palette.placeholder").to_string();
 
             dialog
-                .title(rust_i18n::t!("palette.title").to_string())
+                .title(dialogs::title(rust_i18n::t!("palette.title").to_string()))
                 .close_button(false)
                 .child(
                     CommandPalette::new(&state)
@@ -730,6 +1160,7 @@ impl TotalNavigator {
                         )
                         .empty(|_, _, cx| {
                             div()
+                                .text_body()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(rust_i18n::t!("palette.empty").to_string())
                         })
@@ -777,12 +1208,23 @@ impl TotalNavigator {
 
     // --- Операции и диалоги ----------------------------------------------
 
-    pub(crate) fn busy_label(&self) -> Option<&str> {
-        self.busy.as_ref().map(|busy| busy.label.as_str())
+    pub(crate) fn busy_snapshot(&self) -> Option<JobSnapshot> {
+        if let Some(job) = &self.active_job {
+            return Some(job.snapshot());
+        }
+        if self.notice.is_some() {
+            return None;
+        }
+        self.background_jobs.first().map(JobHandle::snapshot)
     }
 
     pub(crate) fn busy_cancellable(&self) -> bool {
-        self.busy.as_ref().is_some_and(|busy| busy.cancellable)
+        self.active_job.as_ref().is_some_and(|job| {
+            !matches!(
+                job.kind(),
+                JobKind::CheckConflicts | JobKind::Rename | JobKind::Create
+            )
+        })
     }
 
     pub(crate) fn notice(&self) -> Option<(&str, bool)> {
@@ -792,8 +1234,8 @@ impl TotalNavigator {
     }
 
     pub(crate) fn cancel_operation(&mut self) {
-        if let Some(busy) = &self.busy {
-            busy.cancel.store(true, Ordering::Relaxed);
+        if let Some(job) = &self.active_job {
+            job.cancel();
         }
     }
 
@@ -802,26 +1244,49 @@ impl TotalNavigator {
         cx.notify();
     }
 
-    fn start_operation<F>(&mut self, label: String, operation: F, cx: &mut Context<Self>)
-    where
-        F: FnOnce(&Boundary, &AtomicBool) -> Result<OpOutcome, FsError> + Send + 'static,
+    fn start_operation<F>(
+        &mut self,
+        kind: JobKind,
+        label: String,
+        operation: F,
+        cx: &mut Context<Self>,
+    ) where
+        F: for<'a> FnOnce(&Boundary, &mut OpContext<'a>) -> Result<OpOutcome, FsError>
+            + Send
+            + 'static,
     {
-        if self.busy.is_some() {
+        let operation: PendingJob = PendingJob {
+            kind,
+            label,
+            operation: Box::new(operation),
+        };
+        if self.active_job.is_some() {
+            self.pending_jobs.push_back(operation);
+            cx.notify();
             return;
         }
+        self.run_operation(operation, cx);
+    }
+
+    fn run_operation(&mut self, pending: PendingJob, cx: &mut Context<Self>) {
         let Some(boundary) = self.boundary.clone() else {
             return;
         };
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.busy = Some(BusyOp {
-            label,
-            cancel: cancel.clone(),
-            cancellable: true,
-        });
+        let job = JobHandle::new(pending.kind, JobLane::Interactive, pending.label);
+        job.set_status(JobStatus::Running);
+        self.active_job = Some(job.clone());
         self.notice = None;
         cx.notify();
 
-        let task = cx.background_spawn(async move { operation(&boundary, &cancel) });
+        let cancel = job.cancel_token();
+        let progress_job = job.clone();
+        let poll_job = job.clone();
+        let operation = pending.operation;
+        let task = cx.background_spawn(async move {
+            let mut report = move |progress: JobProgress| progress_job.report(progress);
+            let mut context = OpContext::new(&cancel, &mut report);
+            operation(&boundary, &mut context)
+        });
 
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -829,13 +1294,56 @@ impl TotalNavigator {
                 .ok();
         })
         .detach();
+
+        // Прогресс пишется в общий `JobHandle` из фонового потока; кадр
+        // обновляем опросом, пока эта задача остаётся активной.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let active = this.update(cx, |this, cx| {
+                    let same = this
+                        .active_job
+                        .as_ref()
+                        .is_some_and(|job| job.id() == poll_job.id());
+                    if same {
+                        cx.notify();
+                    }
+                    same
+                });
+                if !matches!(active, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn start_next_job(&mut self, cx: &mut Context<Self>) {
+        if self.active_job.is_some() {
+            return;
+        }
+        if let Some(pending) = self.pending_jobs.pop_front() {
+            self.run_operation(pending, cx);
+        }
     }
 
     fn finish_operation(&mut self, result: Result<OpOutcome, FsError>, cx: &mut Context<Self>) {
-        let busy = self.busy.take();
+        let job = self.active_job.take();
+        if let Some(job) = &job {
+            job.set_status(match &result {
+                Ok(_) => JobStatus::Done,
+                Err(FsError::Canceled) => JobStatus::Cancelled,
+                Err(_) => JobStatus::Failed,
+            });
+        }
         match result {
             Ok(outcome) => {
-                let action = busy.map(|busy| busy.label).unwrap_or_default();
+                let action = job
+                    .as_ref()
+                    .map(|job| job.snapshot().label)
+                    .unwrap_or_default();
                 let text = if outcome.skipped > 0 {
                     rust_i18n::t!(
                         "notice.done_skipped",
@@ -849,6 +1357,11 @@ impl TotalNavigator {
                         .to_string()
                 };
                 self.notice = Some(Notice { text, error: false });
+                // Свои же записи не должны вызвать ещё одно перечитывание:
+                // результат операции уже перечитывает обе панели ниже.
+                if let Some(watcher) = self.watcher.as_ref() {
+                    watcher.take_dirty();
+                }
                 self.reload(PaneSide::Left, cx);
                 self.reload(PaneSide::Right, cx);
             }
@@ -860,6 +1373,7 @@ impl TotalNavigator {
             }
         }
         cx.notify();
+        self.start_next_job(cx);
     }
 
     fn validated_name(&mut self, name: &str, cx: &mut Context<Self>) -> Option<String> {
@@ -900,6 +1414,7 @@ impl TotalNavigator {
         self.pending_select[side.index()] = Some(name);
         let label = rust_i18n::t!("command.rename").to_string();
         self.start_operation(
+            JobKind::Rename,
             label,
             move |sandbox, _| {
                 ops::rename(sandbox, &path, &target).map(|_| {
@@ -925,7 +1440,9 @@ impl TotalNavigator {
             return;
         };
         let side = self.state.active();
-        let parent = self.state.pane(side).tab().path().to_path_buf();
+        let Some(parent) = self.state.pane(side).tab().path().map(Path::to_path_buf) else {
+            return;
+        };
         let target = parent.join(&name);
         self.pending_select[side.index()] = Some(name);
 
@@ -935,6 +1452,7 @@ impl TotalNavigator {
             rust_i18n::t!("command.create_file").to_string()
         };
         self.start_operation(
+            JobKind::Create,
             label,
             move |sandbox, _| {
                 if directory {
@@ -955,7 +1473,12 @@ impl TotalNavigator {
 
     fn delete_entries(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let label = rust_i18n::t!("command.delete").to_string();
-        self.start_operation(label, move |sandbox, _| ops::delete(sandbox, &paths), cx);
+        self.start_operation(
+            JobKind::Delete,
+            label,
+            move |sandbox, context| ops::delete_with(sandbox, &paths, context),
+            cx,
+        );
     }
 
     fn start_transfer(
@@ -971,13 +1494,19 @@ impl TotalNavigator {
         } else {
             rust_i18n::t!("command.copy").to_string()
         };
+        let kind = if move_mode {
+            JobKind::Move
+        } else {
+            JobKind::Copy
+        };
         self.start_operation(
+            kind,
             label,
-            move |sandbox, cancel| {
+            move |sandbox, context| {
                 if move_mode {
-                    ops::move_entries(sandbox, &sources, &target, policy, cancel)
+                    ops::move_entries_with(sandbox, &sources, &target, policy, context)
                 } else {
-                    ops::copy(sandbox, &sources, &target, policy, cancel)
+                    ops::copy_with(sandbox, &sources, &target, policy, context)
                 }
             },
             cx,
@@ -993,17 +1522,19 @@ impl TotalNavigator {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy.is_some() {
+        if self.active_job.is_some() {
             return;
         }
         let Some(boundary) = self.boundary.clone() else {
             return;
         };
-        self.busy = Some(BusyOp {
-            label: rust_i18n::t!("notice.checking_conflicts").to_string(),
-            cancel: Arc::new(AtomicBool::new(false)),
-            cancellable: false,
-        });
+        let job = JobHandle::new(
+            JobKind::CheckConflicts,
+            JobLane::Interactive,
+            rust_i18n::t!("notice.checking_conflicts").to_string(),
+        );
+        job.set_status(JobStatus::Running);
+        self.active_job = Some(job.clone());
         self.notice = None;
         cx.notify();
 
@@ -1016,7 +1547,12 @@ impl TotalNavigator {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
-                this.busy = None;
+                this.active_job = None;
+                job.set_status(if result.is_ok() {
+                    JobStatus::Done
+                } else {
+                    JobStatus::Failed
+                });
                 match result {
                     Err(error) => this.set_notice(error_message(&error), true, cx),
                     Ok(conflicts) if conflicts.is_empty() => {
@@ -1089,6 +1625,7 @@ impl TotalNavigator {
 
             let mut body = v_flex()
                 .gap_2()
+                .text_body()
                 .child(div().text_color(muted).child(target_label.clone()));
             if names.len() > 1 {
                 body = body.child(v_flex().gap_1().children(names.iter().take(5).map(|name| {
@@ -1104,76 +1641,83 @@ impl TotalNavigator {
             }
             let body = body.child(div().child(description.clone()));
 
-            dialog.title(title.clone()).child(body).footer(
-                DialogFooter::new()
-                    .gap_2()
-                    .child(
-                        Button::new("conflict-cancel")
-                            .outline()
-                            .w(button_width)
-                            .label(cancel_text.clone())
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new("conflict-skip")
-                            .w(button_width)
-                            .label(skip_text.clone())
-                            .on_click(move |_, window, cx| {
-                                skip_weak
-                                    .update(cx, |this, cx| {
-                                        this.start_transfer(
-                                            skip_sources.clone(),
-                                            skip_target.clone(),
-                                            move_mode,
-                                            ConflictPolicy::Skip,
-                                            cx,
-                                        );
-                                    })
-                                    .ok();
-                                window.close_dialog(cx);
-                            }),
-                    )
-                    .child(
-                        Button::new("conflict-rename")
-                            .primary()
-                            .w(button_width)
-                            .label(rename_text.clone())
-                            .on_click(move |_, window, cx| {
-                                rename_weak
-                                    .update(cx, |this, cx| {
-                                        this.start_transfer(
-                                            rename_sources.clone(),
-                                            rename_target.clone(),
-                                            move_mode,
-                                            ConflictPolicy::Rename,
-                                            cx,
-                                        );
-                                    })
-                                    .ok();
-                                window.close_dialog(cx);
-                            }),
-                    )
-                    .child(
-                        Button::new("conflict-overwrite")
-                            .danger()
-                            .w(button_width)
-                            .label(overwrite_text.clone())
-                            .on_click(move |_, window, cx| {
-                                overwrite_weak
-                                    .update(cx, |this, cx| {
-                                        this.start_transfer(
-                                            overwrite_sources.clone(),
-                                            overwrite_target.clone(),
-                                            move_mode,
-                                            ConflictPolicy::Overwrite,
-                                            cx,
-                                        );
-                                    })
-                                    .ok();
-                                window.close_dialog(cx);
-                            }),
-                    ),
-            )
+            dialog
+                .title(dialogs::title(title.clone()))
+                .child(body)
+                .footer(
+                    DialogFooter::new()
+                        .gap_2()
+                        .child(
+                            Button::new("conflict-cancel")
+                                .small()
+                                .outline()
+                                .w(button_width)
+                                .label(cancel_text.clone())
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("conflict-skip")
+                                .small()
+                                .w(button_width)
+                                .label(skip_text.clone())
+                                .on_click(move |_, window, cx| {
+                                    skip_weak
+                                        .update(cx, |this, cx| {
+                                            this.start_transfer(
+                                                skip_sources.clone(),
+                                                skip_target.clone(),
+                                                move_mode,
+                                                ConflictPolicy::Skip,
+                                                cx,
+                                            );
+                                        })
+                                        .ok();
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("conflict-rename")
+                                .small()
+                                .primary()
+                                .w(button_width)
+                                .label(rename_text.clone())
+                                .on_click(move |_, window, cx| {
+                                    rename_weak
+                                        .update(cx, |this, cx| {
+                                            this.start_transfer(
+                                                rename_sources.clone(),
+                                                rename_target.clone(),
+                                                move_mode,
+                                                ConflictPolicy::Rename,
+                                                cx,
+                                            );
+                                        })
+                                        .ok();
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("conflict-overwrite")
+                                .small()
+                                .danger()
+                                .w(button_width)
+                                .label(overwrite_text.clone())
+                                .on_click(move |_, window, cx| {
+                                    overwrite_weak
+                                        .update(cx, |this, cx| {
+                                            this.start_transfer(
+                                                overwrite_sources.clone(),
+                                                overwrite_target.clone(),
+                                                move_mode,
+                                                ConflictPolicy::Overwrite,
+                                                cx,
+                                            );
+                                        })
+                                        .ok();
+                                    window.close_dialog(cx);
+                                }),
+                        ),
+                )
         });
     }
 
@@ -1203,8 +1747,8 @@ impl TotalNavigator {
             let weak = weak.clone();
             let path = path.clone();
             dialog
-                .title(title.clone())
-                .child(Input::new(&input).cleanable(true))
+                .title(dialogs::title(title.clone()))
+                .child(Input::new(&input).small().cleanable(true))
                 .footer(dialogs::footer(confirm.clone(), move |_, cx| {
                     let name = typed.read(cx).value().to_string();
                     weak.update(cx, |this, cx| {
@@ -1241,8 +1785,8 @@ impl TotalNavigator {
             let typed = input.clone();
             let weak = weak.clone();
             dialog
-                .title(title.clone())
-                .child(Input::new(&input).cleanable(true))
+                .title(dialogs::title(title.clone()))
+                .child(Input::new(&input).small().cleanable(true))
                 .footer(dialogs::footer(confirm.clone(), move |_, cx| {
                     let name = typed.read(cx).value().to_string();
                     weak.update(cx, |this, cx| this.create_entry(name, directory, cx))
@@ -1276,7 +1820,7 @@ impl TotalNavigator {
             let weak = weak.clone();
             let paths = targets.clone();
             alert
-                .title(title.clone())
+                .title(dialogs::title(title.clone()))
                 .description(description.clone())
                 .confirm()
                 .ok_text(ok_text.clone())
@@ -1296,7 +1840,10 @@ impl TotalNavigator {
         if sources.is_empty() {
             return;
         }
-        let target_dir = fm_fs::platform::display_path(self.state.target_dir());
+        let Some(target) = self.state.target_dir() else {
+            return;
+        };
+        let target_dir = fm_fs::platform::display_path(target);
         let (title, confirm) = if move_mode {
             (
                 rust_i18n::t!("dialog.move.title").to_string(),
@@ -1322,7 +1869,7 @@ impl TotalNavigator {
             let weak = weak.clone();
             let sources = sources.clone();
             dialog
-                .title(title.clone())
+                .title(dialogs::title(title.clone()))
                 .child(
                     v_flex()
                         .gap_2()
@@ -1331,7 +1878,7 @@ impl TotalNavigator {
                                 .text_color(cx.theme().muted_foreground)
                                 .child(label.clone()),
                         )
-                        .child(Input::new(&input).cleanable(true)),
+                        .child(Input::new(&input).small().cleanable(true)),
                 )
                 .footer(dialogs::footer(confirm.clone(), move |window, cx| {
                     let target = PathBuf::from(typed.read(cx).value().trim());
@@ -1423,10 +1970,79 @@ impl TotalNavigator {
         self.switch_active(cx);
     }
 
-    fn on_toggle_mark(&mut self, _: &ToggleMark, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_drive_left(&mut self, _: &DriveLeft, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_drive_menu(PaneSide::Left, window, cx);
+    }
+
+    fn on_drive_right(&mut self, _: &DriveRight, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_drive_menu(PaneSide::Right, window, cx);
+    }
+
+    fn toggle_mark(&mut self, cx: &mut Context<Self>) {
         let side = self.state.active();
         self.state.active_pane_mut().tab_mut().toggle_mark();
         self.cursor_changed(side, cx);
+    }
+
+    fn mark_all(&mut self, cx: &mut Context<Self>) {
+        self.state.active_pane_mut().tab_mut().mark_all();
+        cx.notify();
+    }
+
+    fn clear_marks(&mut self, cx: &mut Context<Self>) {
+        self.state.active_pane_mut().tab_mut().clear_marks();
+        cx.notify();
+    }
+
+    fn invert_marks(&mut self, cx: &mut Context<Self>) {
+        self.state.active_pane_mut().tab_mut().invert_marks();
+        cx.notify();
+    }
+
+    fn new_tab(&mut self, cx: &mut Context<Self>) {
+        let side = self.state.active();
+        let tab = self.state.pane(side).tab();
+        let path = tab
+            .path()
+            .map(Path::to_path_buf)
+            .or_else(|| tab.source().base_path().map(Path::to_path_buf))
+            .unwrap_or_else(|| tab.boundary().to_path_buf());
+        let boundary = tab.boundary().to_path_buf();
+        self.state.pane_mut(side).open_tab(path, boundary);
+        self.reload(side, cx);
+    }
+
+    fn close_active_tab(&mut self, cx: &mut Context<Self>) {
+        let side = self.state.active();
+        let active = self.state.pane(side).active_ix();
+        self.close_tab_at(side, active, cx);
+    }
+
+    fn next_tab(&mut self, cx: &mut Context<Self>) {
+        let side = self.state.active();
+        self.state.pane_mut(side).next_tab();
+        self.reload(side, cx);
+    }
+
+    fn previous_tab(&mut self, cx: &mut Context<Self>) {
+        let side = self.state.active();
+        self.state.pane_mut(side).previous_tab();
+        self.reload(side, cx);
+    }
+
+    fn focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let side = self.state.active();
+        let query = self.state.pane(side).tab().filter().query().to_string();
+        self.filter_visible = true;
+        self.filter
+            .update(cx, |state, cx| state.set_value(query, window, cx));
+        let handle = self.filter.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn on_toggle_mark(&mut self, _: &ToggleMark, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_mark(cx);
     }
 
     fn on_calculate_size(&mut self, _: &CalculateSize, _: &mut Window, cx: &mut Context<Self>) {
@@ -1460,18 +2076,15 @@ impl TotalNavigator {
     }
 
     fn on_mark_all(&mut self, _: &MarkAll, _: &mut Window, cx: &mut Context<Self>) {
-        self.state.active_pane_mut().tab_mut().mark_all();
-        cx.notify();
+        self.mark_all(cx);
     }
 
     fn on_clear_marks(&mut self, _: &ClearMarks, _: &mut Window, cx: &mut Context<Self>) {
-        self.state.active_pane_mut().tab_mut().clear_marks();
-        cx.notify();
+        self.clear_marks(cx);
     }
 
     fn on_invert_marks(&mut self, _: &InvertMarks, _: &mut Window, cx: &mut Context<Self>) {
-        self.state.active_pane_mut().tab_mut().invert_marks();
-        cx.notify();
+        self.invert_marks(cx);
     }
 
     fn on_quit(&mut self, _: &Quit, window: &mut Window, _: &mut Context<Self>) {
@@ -1479,22 +2092,18 @@ impl TotalNavigator {
     }
 
     fn on_new_tab(&mut self, _: &NewTab, _: &mut Window, cx: &mut Context<Self>) {
-        let side = self.state.active();
-        let path = self.state.pane(side).tab().path().to_path_buf();
-        let boundary = self.state.pane(side).tab().boundary().to_path_buf();
-        self.state.pane_mut(side).open_tab(path, boundary);
-        self.reload(side, cx);
+        self.new_tab(cx);
     }
 
-    /// Закрывает вкладку по индексу; перечитывает панель, если сменился путь.
+    /// Закрывает вкладку по индексу; перечитывает панель, если сменился источник.
     pub(crate) fn close_tab_at(&mut self, side: PaneSide, index: usize, cx: &mut Context<Self>) {
         let pane = self.state.pane_mut(side);
-        let path_before = pane.tab().path().to_path_buf();
+        let source_before = pane.tab().source().clone();
         if !pane.close_tab(index) {
             return;
         }
-        let path_after = pane.tab().path().to_path_buf();
-        if path_after != path_before {
+        let source_after = pane.tab().source().clone();
+        if source_after != source_before {
             self.reload(side, cx);
         } else {
             cx.notify();
@@ -1502,21 +2111,15 @@ impl TotalNavigator {
     }
 
     fn on_close_tab(&mut self, _: &CloseTab, _: &mut Window, cx: &mut Context<Self>) {
-        let side = self.state.active();
-        let active = self.state.pane(side).active_ix();
-        self.close_tab_at(side, active, cx);
+        self.close_active_tab(cx);
     }
 
     fn on_next_tab(&mut self, _: &NextTab, _: &mut Window, cx: &mut Context<Self>) {
-        let side = self.state.active();
-        self.state.pane_mut(side).next_tab();
-        self.reload(side, cx);
+        self.next_tab(cx);
     }
 
     fn on_previous_tab(&mut self, _: &PreviousTab, _: &mut Window, cx: &mut Context<Self>) {
-        let side = self.state.active();
-        self.state.pane_mut(side).previous_tab();
-        self.reload(side, cx);
+        self.previous_tab(cx);
     }
 
     fn sort_by(&mut self, key: SortKey, cx: &mut Context<Self>) {
@@ -1593,13 +2196,7 @@ impl TotalNavigator {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.editor.is_some() {
-            self.close_editor(window, cx);
-            return;
-        }
-        if self.viewer.is_some() {
-            self.viewer = None;
-        } else if self.showcase_open {
+        if self.showcase_open {
             self.showcase_open = false;
         } else if self.filter_visible {
             self.filter_visible = false;
@@ -1612,10 +2209,7 @@ impl TotalNavigator {
         cx.notify();
     }
 
-    fn open_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.is_some() {
-            return;
-        }
+    fn open_viewer(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let side = self.state.active();
         let Some(entry) = self.state.pane(side).tab().current() else {
             return;
@@ -1629,218 +2223,110 @@ impl TotalNavigator {
 
         let path = entry.path().to_path_buf();
         let title = entry.name().to_string();
-        let size = entry.size();
-        self.viewer_generation = self.viewer_generation.wrapping_add(1);
-        let generation = self.viewer_generation;
-        self.viewer = Some(Viewer {
-            title,
-            lines: Rc::new(Vec::new()),
-            size,
-            truncated: false,
-            loading: true,
-            error: None,
-        });
-        self.viewer_scroll.scroll_to_item(0, ScrollStrategy::Top);
-        window.focus(&self.focus_handle, cx);
-        cx.notify();
 
-        let task = cx.background_spawn(async move {
-            fm_fs::read_text_preview(&boundary, &path, fm_fs::PREVIEW_LIMIT)
-        });
+        let open: HashSet<_> = cx
+            .windows()
+            .iter()
+            .map(|handle| handle.window_id())
+            .collect();
+        self.viewers
+            .retain(|viewer| open.contains(&viewer.window.window_id()));
 
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |this, cx| {
-                if this.viewer_generation != generation {
-                    return;
-                }
-                if let Some(viewer) = this.viewer.as_mut() {
-                    viewer.loading = false;
-                    match result {
-                        Ok(preview) => {
-                            viewer.size = preview.size;
-                            viewer.truncated = preview.truncated;
-                            viewer.lines =
-                                Rc::new(preview.text.lines().map(str::to_string).collect());
-                        }
-                        Err(error) => viewer.error = Some(error),
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn open_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let side = self.state.active();
-        let Some(entry) = self.state.pane(side).tab().current() else {
-            return;
-        };
-        if entry.is_parent() || entry.is_dir() {
+        if let Some(existing) = self.viewers.iter().find(|viewer| viewer.path == path) {
+            let view = existing.view.clone();
+            let _ = existing.window.update(cx, |_, window, cx| {
+                window.activate_window();
+                view.update(cx, |view, cx| view.focus(window, cx));
+            });
             return;
         }
-        let Some(boundary) = self.boundary.clone() else {
-            return;
-        };
 
-        let path = entry.path().to_path_buf();
-        let title = entry.name().to_string();
-        self.viewer = None;
-        self.editor_generation = self.editor_generation.wrapping_add(1);
-        let generation = self.editor_generation;
+        let view_boundary = boundary.clone();
+        let view_path = path.clone();
+        let result = gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(theme::viewer_window_width(), theme::viewer_window_height()),
+                    cx,
+                ))),
+                ..WindowOptions::default()
+            },
+            cx,
+            move |window, cx| {
+                window.set_window_title(&format!("{title} — Total Navigator"));
+                cx.new(|cx| ViewerWindow::new(window, cx, view_boundary, view_path))
+            },
+        );
 
-        let textarea = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .rows(24)
-                .placeholder(rust_i18n::t!("editor.placeholder").to_string())
-        });
-        let subscription = cx.subscribe(&textarea, |this, _, event: &InputEvent, cx| {
-            if let InputEvent::Change = event {
-                if let Some(editor) = this.editor.as_mut() {
-                    editor.dirty = true;
-                }
-                cx.notify();
+        match result {
+            Ok((window, view)) => self.viewers.push(OpenViewer { path, window, view }),
+            Err(error) => {
+                let message =
+                    rust_i18n::t!("viewer.open_failed", message = error.to_string()).to_string();
+                self.set_notice(message, true, cx);
             }
-        });
-        let handle = textarea.read(cx).focus_handle(cx);
-
-        self.editor = Some(Editor {
-            path: path.clone(),
-            title,
-            textarea,
-            dirty: false,
-            saving: false,
-            loading: true,
-            error: None,
-        });
-        self._editor_subscription = Some(subscription);
-        handle.focus(window, cx);
-        cx.notify();
-
-        let task = cx.background_spawn(async move {
-            fm_fs::read_text_preview(&boundary, &path, fm_fs::EDIT_LIMIT)
-        });
-
-        cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
-            this.update_in(cx, |this, window, cx| {
-                if this.editor_generation != generation {
-                    return;
-                }
-                let Some(editor) = this.editor.as_mut() else {
-                    return;
-                };
-                editor.loading = false;
-                match result {
-                    Ok(preview) if !preview.truncated => {
-                        editor
-                            .textarea
-                            .update(cx, |state, cx| state.set_value(preview.text, window, cx));
-                        editor.dirty = false;
-                    }
-                    Ok(_) => {
-                        editor.error = Some(FsError::Io {
-                            path: editor.path.clone(),
-                            message: rust_i18n::t!("editor.too_large").to_string(),
-                        });
-                    }
-                    Err(error) => editor.error = Some(error),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        }
     }
 
-    fn save_editor(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = self.editor.as_ref() else {
+    fn open_editor(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let side = self.state.active();
+        let Some(entry) = self.state.pane(side).tab().current() else {
             return;
         };
-        if editor.saving || editor.loading {
+        if entry.is_parent() || entry.is_dir() {
             return;
         }
-        let path = editor.path.clone();
-        let text = editor.textarea.read(cx).value().to_string();
         let Some(boundary) = self.boundary.clone() else {
             return;
         };
-        let generation = self.editor_generation;
 
-        if let Some(editor) = self.editor.as_mut() {
-            editor.saving = true;
-            editor.error = None;
-        }
-        cx.notify();
+        let path = entry.path().to_path_buf();
+        let title = entry.name().to_string();
 
-        let task = cx.background_spawn(async move { ops::write_text(&boundary, &path, &text) });
+        let open: HashSet<_> = cx
+            .windows()
+            .iter()
+            .map(|handle| handle.window_id())
+            .collect();
+        self.editors
+            .retain(|editor| open.contains(&editor.window.window_id()));
 
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |this, cx| {
-                if this.editor_generation != generation {
-                    return;
-                }
-                let mut saved = false;
-                if let Some(editor) = this.editor.as_mut() {
-                    editor.saving = false;
-                    match result {
-                        Ok(_) => {
-                            editor.dirty = false;
-                            this.notice = Some(Notice {
-                                text: rust_i18n::t!("editor.saved").to_string(),
-                                error: false,
-                            });
-                            saved = true;
-                        }
-                        Err(error) => editor.error = Some(error),
-                    }
-                }
-                if saved {
-                    // Размер и дата изменения в панелях должны обновиться.
-                    this.reload(PaneSide::Left, cx);
-                    this.reload(PaneSide::Right, cx);
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.editor.as_ref() else {
-            return;
-        };
-        if !editor.dirty {
-            self.editor = None;
-            self._editor_subscription = None;
-            cx.notify();
+        if let Some(existing) = self.editors.iter().find(|editor| editor.path == path) {
+            let view = existing.view.clone();
+            let _ = existing.window.update(cx, |_, window, cx| {
+                window.activate_window();
+                view.update(cx, |view, cx| view.focus(window, cx));
+            });
             return;
         }
 
-        let weak = self.downgrade(cx);
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let weak = weak.clone();
-            alert
-                .title(rust_i18n::t!("editor.discard.title").to_string())
-                .description(rust_i18n::t!("editor.discard.description").to_string())
-                .confirm()
-                .ok_text(rust_i18n::t!("editor.discard.ok").to_string())
-                .ok_variant(ButtonVariant::Danger)
-                .cancel_text(rust_i18n::t!("common.cancel").to_string())
-                .on_ok(move |_, _, cx| {
-                    weak.update(cx, |this, cx| {
-                        this.editor = None;
-                        this._editor_subscription = None;
-                        cx.notify();
-                    })
-                    .ok();
-                    true
-                })
-        });
+        let view_boundary = boundary.clone();
+        let view_path = path.clone();
+        let result = gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(theme::editor_window_width(), theme::editor_window_height()),
+                    cx,
+                ))),
+                ..WindowOptions::default()
+            },
+            cx,
+            move |window, cx| {
+                window.set_window_title(&format!("{title} — Total Navigator"));
+                cx.new(|cx| EditorWindow::new(window, cx, view_boundary, view_path))
+            },
+        );
+
+        match result {
+            Ok((window, view)) => self.editors.push(OpenEditor { path, window, view }),
+            Err(error) => {
+                let message =
+                    rust_i18n::t!("editor.open_failed", message = error.to_string()).to_string();
+                self.set_notice(message, true, cx);
+            }
+        }
     }
 
     fn on_view(&mut self, _: &View, window: &mut Window, cx: &mut Context<Self>) {
@@ -1849,10 +2335,6 @@ impl TotalNavigator {
 
     fn on_edit(&mut self, _: &Edit, window: &mut Window, cx: &mut Context<Self>) {
         self.open_editor(window, cx);
-    }
-
-    fn on_save_editor(&mut self, _: &SaveEditor, _: &mut Window, cx: &mut Context<Self>) {
-        self.save_editor(cx);
     }
 
     fn on_toggle_hidden(&mut self, _: &ToggleHidden, _: &mut Window, cx: &mut Context<Self>) {
@@ -1879,31 +2361,27 @@ impl TotalNavigator {
     }
 
     fn on_focus_filter(&mut self, _: &FocusFilter, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.is_some() || self.viewer.is_some() {
-            return;
-        }
-        let side = self.state.active();
-        let query = self.state.pane(side).tab().filter().query().to_string();
-        self.filter_visible = true;
-        self.filter
-            .update(cx, |state, cx| state.set_value(query, window, cx));
-        let handle = self.filter.read(cx).focus_handle(cx);
-        handle.focus(window, cx);
-        cx.notify();
+        self.focus_filter(window, cx);
     }
 }
 
 impl Render for TotalNavigator {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let background = cx.theme().background;
         let foreground = cx.theme().foreground;
+        let chrome = if self.showcase_open || self.overlay_open() || self.startup_error.is_some() {
+            None
+        } else {
+            Some(
+                v_flex()
+                    .child(views::menu_bar::render(self, window, cx))
+                    .child(views::toolbar::render(self, window, cx))
+                    .into_any_element(),
+            )
+        };
 
         let body = if self.showcase_open {
             self.showcase.clone().into_any_element()
-        } else if self.editor.is_some() {
-            views::editor::render(self, cx).into_any_element()
-        } else if self.viewer.is_some() {
-            views::viewer::render(self, cx).into_any_element()
         } else if let Some(error) = self.startup_error() {
             views::error_screen::render(error, cx).into_any_element()
         } else {
@@ -1929,6 +2407,7 @@ impl Render for TotalNavigator {
 
         v_flex()
             .size_full()
+            .text_body()
             .key_context(if self.overlay_open() {
                 KEY_CONTEXT_OVERLAY
             } else {
@@ -1951,6 +2430,8 @@ impl Render for TotalNavigator {
             .on_action(cx.listener(Self::on_back))
             .on_action(cx.listener(Self::on_forward))
             .on_action(cx.listener(Self::on_switch_pane))
+            .on_action(cx.listener(Self::on_drive_left))
+            .on_action(cx.listener(Self::on_drive_right))
             .on_action(cx.listener(Self::on_toggle_mark))
             .on_action(cx.listener(Self::on_calculate_size))
             .on_action(cx.listener(Self::on_calculate_all_sizes))
@@ -1974,7 +2455,6 @@ impl Render for TotalNavigator {
             .on_action(cx.listener(Self::on_focus_filter))
             .on_action(cx.listener(Self::on_view))
             .on_action(cx.listener(Self::on_edit))
-            .on_action(cx.listener(Self::on_save_editor))
             .on_action(cx.listener(Self::on_toggle_hidden))
             .on_action(cx.listener(Self::on_toggle_showcase))
             .on_action(cx.listener(Self::on_close_showcase))
@@ -1982,6 +2462,7 @@ impl Render for TotalNavigator {
             .on_action(cx.listener(Self::on_quit))
             .bg(background)
             .text_color(foreground)
+            .when_some(chrome, |this, chrome| this.child(chrome))
             .child(body)
             .child(views::status_bar::render(self, cx))
             .child(views::bottom_bar::render(self, cx))
@@ -2047,6 +2528,8 @@ fn key_binding(command: Command, key: &str, context: &'static str) -> Option<Key
         Command::Back => KeyBinding::new(key, GoBack, Some(context)),
         Command::Forward => KeyBinding::new(key, GoForward, Some(context)),
         Command::SwitchPane => KeyBinding::new(key, SwitchPane, Some(context)),
+        Command::DriveLeft => KeyBinding::new(key, DriveLeft, Some(context)),
+        Command::DriveRight => KeyBinding::new(key, DriveRight, Some(context)),
         Command::ToggleMark => KeyBinding::new(key, ToggleMark, Some(context)),
         Command::MarkAll => KeyBinding::new(key, MarkAll, Some(context)),
         Command::ClearMarks => KeyBinding::new(key, ClearMarks, Some(context)),
@@ -2073,6 +2556,7 @@ fn key_binding(command: Command, key: &str, context: &'static str) -> Option<Key
         Command::CloseShowcase => KeyBinding::new(key, CloseShowcase, Some(context)),
         Command::Quit => KeyBinding::new(key, Quit, Some(context)),
         Command::ClearFilter => return None,
+        Command::CommandPalette => KeyBinding::new(key, ToggleCommandPalette, Some(context)),
     })
 }
 

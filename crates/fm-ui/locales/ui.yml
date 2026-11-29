@@ -6,6 +6,147 @@ app:
   unrestricted:
     en: No sandbox
     ru: Без песочницы
+menu:
+  file:
+    en: File
+    ru: Файл
+  edit:
+    en: Edit
+    ru: Правка
+  view:
+    en: View
+    ru: Вид
+  navigation:
+    en: Navigation
+    ru: Навигация
+  help:
+    en: Help
+    ru: Помощь
+  item:
+    open:
+      en: Open
+      ru: Открыть
+    view:
+      en: View
+      ru: Просмотр
+    edit:
+      en: Edit
+      ru: Редактор
+    copy:
+      en: Copy
+      ru: Копировать
+    move:
+      en: Move
+      ru: Переместить
+    new_folder:
+      en: New folder
+      ru: Новая папка
+    new_file:
+      en: New file
+      ru: Новый файл
+    delete:
+      en: Delete
+      ru: Удалить
+    quit:
+      en: Quit
+      ru: Выход
+    rename:
+      en: Rename
+      ru: Переименовать
+    toggle_mark:
+      en: Mark
+      ru: Отметить
+    mark_all:
+      en: Mark all
+      ru: Отметить всё
+    clear_marks:
+      en: Clear marks
+      ru: Снять отметки
+    invert_marks:
+      en: Invert marks
+      ru: Инвертировать отметки
+    filter:
+      en: Filter
+      ru: Фильтр
+    hidden:
+      en: Hidden files
+      ru: Скрытые файлы
+    sort_name:
+      en: Name
+      ru: Имя
+    sort_size:
+      en: Size
+      ru: Размер
+    sort_modified:
+      en: Modified
+      ru: Изменён
+    sort_kind:
+      en: Type
+      ru: Тип
+    back:
+      en: Back
+      ru: Назад
+    forward:
+      en: Forward
+      ru: Вперёд
+    up:
+      en: Up one level
+      ru: На уровень вверх
+    switch_pane:
+      en: Switch pane
+      ru: Сменить панель
+    drive_left:
+      en: Left pane drive
+      ru: Диск левой панели
+    drive_right:
+      en: Right pane drive
+      ru: Диск правой панели
+    new_tab:
+      en: New tab
+      ru: Новая вкладка
+    close_tab:
+      en: Close tab
+      ru: Закрыть вкладку
+    next_tab:
+      en: Next tab
+      ru: Следующая вкладка
+    previous_tab:
+      en: Previous tab
+      ru: Предыдущая вкладка
+    refresh:
+      en: Refresh
+      ru: Обновить
+    commands:
+      en: Commands
+      ru: Команды
+    tokens:
+      en: UI tokens
+      ru: Токены UI
+toolbar:
+  back:
+    en: Back (Alt+Left)
+    ru: Назад (Alt+Left)
+  forward:
+    en: Forward (Alt+Right)
+    ru: Вперёд (Alt+Right)
+  up:
+    en: Up one level (Backspace)
+    ru: На уровень вверх (Backspace)
+  refresh:
+    en: Refresh (Ctrl+R)
+    ru: Обновить (Ctrl+R)
+  new_tab:
+    en: New tab (Ctrl+T)
+    ru: Новая вкладка (Ctrl+T)
+  close_tab:
+    en: Close tab (Ctrl+W)
+    ru: Закрыть вкладку (Ctrl+W)
+  commands:
+    en: Commands (Ctrl+K)
+    ru: Команды (Ctrl+K)
+  drives:
+    en: Drives (Alt+F1 / Alt+F2)
+    ru: Диски (Alt+F1 / Alt+F2)
 bottom:
   view:
     en: F3 View
@@ -204,6 +345,19 @@ pane:
   right:
     en: Right panel
     ru: Правая панель
+  drives:
+    tooltip:
+      en: Drives (Alt+F1 / Alt+F2)
+      ru: Диски (Alt+F1 / Alt+F2)
+    sandbox:
+      en: Sandbox
+      ru: Песочница
+    removable:
+      en: Removable
+      ru: Съёмный
+    free:
+      en: "%{size} free"
+      ru: "%{size} свободно"
   empty:
     en: This folder is empty
     ru: Папка пуста
@@ -262,6 +416,9 @@ status:
   disk:
     en: "Σ %{size} · free %{free}"
     ru: "Σ %{size} · свободно %{free}"
+  progress:
+    en: "%{label} · %{done}/%{total}"
+    ru: "%{label} · %{done}/%{total}"
 viewer:
   hint:
     en: Esc — close
@@ -269,16 +426,37 @@ viewer:
   loading:
     en: Loading…
     ru: Загрузка…
+  loading_image:
+    en: Loading image…
+    ru: Загрузка изображения…
   empty:
     en: The file is empty
     ru: Файл пуст
   truncated:
     en: Showing the first 2 MB
     ru: Показаны первые 2 МБ
+  image:
+    en: Image
+    ru: Изображение
+  image_failed:
+    en: Cannot display this image
+    ru: Не удалось показать изображение
+  binary:
+    en: Binary
+    ru: Двоичный
+  indexing:
+    en: Indexing…
+    ru: Индексация…
+  lines:
+    en: "Lines: %{count}"
+    ru: "Строк: %{count}"
+  open_failed:
+    en: "Cannot open the viewer window: %{message}"
+    ru: "Не удалось открыть окно просмотра: %{message}"
 editor:
   hint:
-    en: Enter newline · Ctrl+S save · Esc close
-    ru: Enter перенос · Ctrl+S сохранить · Esc закрыть
+    en: Ctrl+F find · Ctrl+G line · Ctrl+S save · Ctrl+W close · Ctrl+± zoom
+    ru: Ctrl+F поиск · Ctrl+G строка · Ctrl+S сохранить · Ctrl+W закрыть · Ctrl+± зум
   dirty:
     en: Unsaved changes
     ru: Есть изменения
@@ -291,12 +469,69 @@ editor:
   saved:
     en: Saved
     ru: Сохранено
+  open_failed:
+    en: "Cannot open the editor window: %{message}"
+    ru: "Не удалось открыть окно редактора: %{message}"
+  json_checking:
+    en: JSON…
+    ru: JSON…
+  json_valid:
+    en: JSON ✓
+    ru: JSON ✓
+  json_invalid:
+    en: "JSON · line %{line}, col %{column}"
+    ru: "JSON · строка %{line}, столбец %{column}"
+  auto:
+    en: auto
+    ru: авто
   too_large:
     en: The file is too large to edit
     ru: Файл слишком велик для редактирования
-  placeholder:
-    en: Start typing…
-    ru: Начните вводить…
+  encoding_locked:
+    en: Discard changes before changing the encoding
+    ru: Отмените изменения перед сменой кодировки
+  position:
+    en: "Ln %{line}, Col %{col}"
+    ru: "Стр %{line}, Стлб %{col}"
+  colors:
+    en: Colors
+    ru: Цвета
+  wrap_on:
+    en: Wrap on
+    ru: Перенос вкл
+  wrap_off:
+    en: Wrap off
+    ru: Перенос выкл
+  go_to_line:
+    title:
+      en: Go to line
+      ru: Перейти к строке
+    placeholder:
+      en: Line number
+      ru: Номер строки
+    ok:
+      en: Go
+      ru: Перейти
+  changed_on_disk:
+    title:
+      en: File changed on disk
+      ru: Файл изменён на диске
+    description:
+      en: Another program changed the file. Overwriting will discard those changes.
+      ru: Другая программа изменила файл. Перезапись отменит эти изменения.
+    overwrite:
+      en: Overwrite
+      ru: Перезаписать
+  quit_dirty:
+    title:
+      en: Quit without saving?
+      ru: Выйти без сохранения?
+    description:
+      en: Unsaved changes will be lost.
+      ru: Несохранённые изменения будут потеряны.
+    ok:
+      en: Quit
+      ru: Выйти
   discard:
     title:
       en: Discard changes?
@@ -350,6 +585,9 @@ showcase:
   density:
     en: Density and columns
     ru: Плотность и колонки
+  family_tokens:
+    en: Family tokens
+    ru: Токены семейства
   filter:
     en: Filter
     ru: Фильтр
@@ -369,6 +607,9 @@ error:
   not_a_directory:
     en: "Not a folder: %{path}"
     ru: "Это не папка: %{path}"
+  not_text:
+    en: "Not a text file: %{path}"
+    ru: "Это не текстовый файл: %{path}"
   permission_denied:
     en: "Access denied: %{path}"
     ru: "Нет доступа: %{path}"
@@ -378,6 +619,9 @@ error:
   canceled:
     en: Operation canceled
     ru: Операция отменена
+  watch:
+    en: "Auto-refresh unavailable: %{message}"
+    ru: "Автообновление недоступно: %{message}"
   io:
     en: "%{path}: %{message}"
     ru: "%{path}: %{message}"

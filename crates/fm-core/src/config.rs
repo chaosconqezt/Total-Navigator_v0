@@ -170,6 +170,8 @@ pub fn default_bindings() -> Vec<KeyBindingSpec> {
     bind(Command::Back, &["alt-left"]);
     bind(Command::Forward, &["alt-right"]);
     bind(Command::SwitchPane, &["tab"]);
+    bind(Command::DriveLeft, &["alt-f1"]);
+    bind(Command::DriveRight, &["alt-f2"]);
 
     bind(Command::ToggleMark, &["insert"]);
     bind(Command::MarkAll, &["ctrl-a"]);

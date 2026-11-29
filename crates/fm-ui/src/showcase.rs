@@ -6,15 +6,20 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, h_flex,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, Context, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Render, SharedString, Styled as _, Window, div,
 };
+use gpui_kit_theme::{
+    CONTROL_SIZE, FOCUS_RING, RADIUS_CONTROL, RADIUS_SURFACE, ROW_HEIGHT, SHADOW,
+};
 
 use crate::theme;
+use crate::theme::TextToken as _;
 
 /// Панель-справочник по дизайн-токенам и базовым контролам.
 pub struct Showcase {
@@ -63,33 +68,30 @@ impl Showcase {
 impl Render for Showcase {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let palette = theme::palette(theme);
         let background = theme.background;
         let foreground = theme.foreground;
         let muted = theme.muted;
         let muted_foreground = theme.muted_foreground;
-        let accent = theme.accent;
-        let primary = theme.primary;
-        let secondary = theme.secondary;
         let border = theme.border;
-        let danger = theme.danger;
-        let warning = theme.warning;
-        let success = theme.success;
         let radius = theme.radius;
-        let selection = theme::selection_background(theme);
-        let folder_icon = theme::folder_icon(theme);
-        let file_icon = theme::file_icon(theme);
-        let missing = theme::compare_missing(theme);
-        let newer = theme::compare_newer(theme);
+        let selection = theme::selection_background(&palette);
+        let cursor = theme::cursor_background(&palette, true);
+        let marked = theme::marked_background(&palette);
+        let folder_icon = theme::folder_icon(&palette);
+        let file_icon = theme::file_icon(&palette);
+        let missing = theme::compare_missing(&palette);
+        let newer = theme::compare_newer(&palette);
         let mode = theme.mode;
         let row_colors = RowColors {
             background,
             foreground,
             muted,
             muted_foreground,
-            cursor: theme::cursor_background(theme, true),
-            cursor_foreground: theme::cursor_foreground(theme, true),
-            marked: theme::marked_background(theme),
-            marked_foreground: theme::marked_foreground(theme),
+            cursor,
+            cursor_foreground: theme::cursor_foreground(&palette, true),
+            marked,
+            marked_foreground: theme::marked_foreground(&palette),
             folder_icon,
             file_icon,
             missing,
@@ -104,11 +106,13 @@ impl Render for Showcase {
             .overflow_y_scrollbar()
             .p_3()
             .gap_4()
+            .text_body()
             .bg(background)
             .text_color(foreground)
             .child(
                 v_flex()
                     .gap_1()
+                    .text_body()
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -142,25 +146,138 @@ impl Render for Showcase {
                             .flex_wrap()
                             .gap_2()
                             .child(swatch(
-                                "background",
-                                background,
+                                "window",
+                                palette.window,
                                 border,
                                 radius,
                                 muted_foreground,
                             ))
-                            .child(swatch("muted", muted, border, radius, muted_foreground))
-                            .child(swatch("accent", accent, border, radius, muted_foreground))
                             .child(swatch(
-                                "secondary",
-                                secondary,
+                                "chrome",
+                                palette.chrome,
                                 border,
                                 radius,
                                 muted_foreground,
                             ))
-                            .child(swatch("primary", primary, border, radius, muted_foreground))
-                            .child(swatch("danger", danger, border, radius, muted_foreground))
-                            .child(swatch("warning", warning, border, radius, muted_foreground))
-                            .child(swatch("success", success, border, radius, muted_foreground))
+                            .child(swatch(
+                                "panel",
+                                palette.panel,
+                                border,
+                                radius,
+                                muted_foreground,
+                            ))
+                            .child(swatch(
+                                "row alt",
+                                palette.row_alt,
+                                border,
+                                radius,
+                                muted_foreground,
+                            ))
+                            .child(swatch(
+                                "row hover",
+                                palette.row_hover,
+                                border,
+                                radius,
+                                muted_foreground,
+                            ))
+                            .child(swatch(
+                                "row selected",
+                                palette.row_selected,
+                                border,
+                                radius,
+                                muted_foreground,
+                            ))
+                            .child(swatch(
+                                "border",
+                                palette.border,
+                                border,
+                                radius,
+                                muted_foreground,
+                            ))
+                            .child(swatch(
+                                "text",
+                                palette.text,
+                                border,
+                                radius,
+                                muted_foreground,
+                            ))
+                            .child(swatch(
+                                "text muted",
+                                palette.text_muted,
+                                border,
+                                radius,
+                                muted_foreground,
+                            ))
+                            .child(swatch(
+                                "text on accent",
+                                palette.text_on_accent,
+                                border,
+                                radius,
+                                muted_foreground,
+                            ))
+                            .child(swatch(
+                                "accent",
+                                palette.accent,
+                                border,
+                                radius,
+                                muted_foreground,
+                            ))
+                            .child(swatch(
+                                "control",
+                                palette.control,
+                                border,
+                                radius,
+                                muted_foreground,
+                            ))
+                            .child(swatch(
+                                "control hover",
+                                palette.control_hover,
+                                border,
+                                radius,
+                                muted_foreground,
+                            ))
+                            .child(swatch(
+                                "info",
+                                palette.info,
+                                border,
+                                radius,
+                                muted_foreground,
+                            ))
+                            .child(swatch(
+                                "success",
+                                palette.success,
+                                border,
+                                radius,
+                                muted_foreground,
+                            ))
+                            .child(swatch(
+                                "warning",
+                                palette.warning,
+                                border,
+                                radius,
+                                muted_foreground,
+                            ))
+                            .child(swatch(
+                                "destructive",
+                                palette.destructive,
+                                border,
+                                radius,
+                                muted_foreground,
+                            ))
+                            .child(swatch(
+                                "danger",
+                                palette.danger,
+                                border,
+                                radius,
+                                muted_foreground,
+                            ))
+                            .child(swatch(
+                                "folder",
+                                palette.folder,
+                                border,
+                                radius,
+                                muted_foreground,
+                            ))
                             .child(swatch(
                                 "selection",
                                 selection,
@@ -168,6 +285,8 @@ impl Render for Showcase {
                                 radius,
                                 muted_foreground,
                             ))
+                            .child(swatch("cursor", cursor, border, radius, muted_foreground))
+                            .child(swatch("marked", marked, border, radius, muted_foreground))
                             .child(swatch(
                                 "folder icon",
                                 folder_icon,
@@ -205,7 +324,7 @@ impl Render for Showcase {
                         rust_i18n::t!("showcase.path").to_string(),
                         muted_foreground,
                     ))
-                    .child(div().w_full().child(
+                    .child(div().w_full().text_body().child(
                         Breadcrumb::new().text_color(foreground).children([
                             BreadcrumbItem::new("sandbox").on_click(|_, _, _| {}),
                             BreadcrumbItem::new("projects").on_click(|_, _, _| {}),
@@ -247,6 +366,7 @@ impl Render for Showcase {
                             .child(
                                 div().flex_1().min_w_0().child(
                                     Button::new("demo-bottom-view")
+                                        .small()
                                         .w_full()
                                         .label(rust_i18n::t!("bottom.view").to_string()),
                                 ),
@@ -254,6 +374,7 @@ impl Render for Showcase {
                             .child(
                                 div().flex_1().min_w_0().child(
                                     Button::new("demo-bottom-copy")
+                                        .small()
                                         .w_full()
                                         .label(rust_i18n::t!("bottom.copy").to_string()),
                                 ),
@@ -261,12 +382,14 @@ impl Render for Showcase {
                             .child(
                                 div().flex_1().min_w_0().child(
                                     Button::new("demo-bottom-delete")
+                                        .small()
                                         .w_full()
                                         .label(rust_i18n::t!("bottom.delete").to_string()),
                                 ),
                             )
                             .child(
                                 Button::new("demo-bottom-tokens")
+                                    .small()
                                     .w(theme::button_width())
                                     .label(rust_i18n::t!("showcase.open").to_string()),
                             ),
@@ -285,10 +408,15 @@ impl Render for Showcase {
                             .child(
                                 Tag::secondary()
                                     .outline()
+                                    .small()
+                                    .text_body()
                                     .child(rust_i18n::t!("app.sandbox").to_string()),
                             )
                             .child(
-                                Tag::warning().child(rust_i18n::t!("app.unrestricted").to_string()),
+                                Tag::warning()
+                                    .small()
+                                    .text_body()
+                                    .child(rust_i18n::t!("app.unrestricted").to_string()),
                             ),
                     ),
             )
@@ -303,8 +431,16 @@ impl Render for Showcase {
                         h_flex()
                             .gap_3()
                             .items_start()
-                            .child(div().w_64().child(Input::new(&self.filter).cleanable(true)))
-                            .child(div().w_64().child(Input::new(&self.rename).disabled(true))),
+                            .child(
+                                div()
+                                    .w_64()
+                                    .child(Input::new(&self.filter).small().cleanable(true)),
+                            )
+                            .child(
+                                div()
+                                    .w_64()
+                                    .child(Input::new(&self.rename).small().disabled(true)),
+                            ),
                     ),
             )
             .child(
@@ -317,6 +453,7 @@ impl Render for Showcase {
                     .child(
                         v_flex()
                             .gap_1()
+                            .text_body()
                             .child(div().child("Regular"))
                             .child(div().font_weight(FontWeight::SEMIBOLD).child("Semibold"))
                             .child(div().font_weight(FontWeight::BOLD).child("Bold"))
@@ -429,12 +566,130 @@ impl Render for Showcase {
                             )),
                     ),
             )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(section_title(
+                        rust_i18n::t!("showcase.family_tokens").to_string(),
+                        muted_foreground,
+                    ))
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(metric(
+                                "row height",
+                                format!("{:.2} rem", ROW_HEIGHT.0),
+                                border,
+                                muted_foreground,
+                            ))
+                            .child(metric(
+                                "menu width",
+                                format!("{:.2} rem", theme::menu_width().0),
+                                border,
+                                muted_foreground,
+                            ))
+                            .child(metric(
+                                "encoding width",
+                                format!("{:.2} rem", theme::encoding_select_width().0),
+                                border,
+                                muted_foreground,
+                            ))
+                            .child(metric(
+                                "line ending width",
+                                format!("{:.2} rem", theme::line_ending_select_width().0),
+                                border,
+                                muted_foreground,
+                            ))
+                            .child(metric(
+                                "color panel width",
+                                format!("{:.2} rem", theme::color_panel_width().0),
+                                border,
+                                muted_foreground,
+                            ))
+                            .child(metric(
+                                "editor zoom",
+                                format!(
+                                    "{}–{}%",
+                                    theme::EDITOR_ZOOM_STEPS[0],
+                                    theme::EDITOR_ZOOM_STEPS
+                                        [theme::EDITOR_ZOOM_STEPS.len().saturating_sub(1)]
+                                ),
+                                border,
+                                muted_foreground,
+                            ))
+                            .child(metric(
+                                "editor window",
+                                format!(
+                                    "{:.0}×{:.0} px",
+                                    f32::from(theme::editor_window_width()),
+                                    f32::from(theme::editor_window_height())
+                                ),
+                                border,
+                                muted_foreground,
+                            ))
+                            .child(metric(
+                                "radius control",
+                                format!("{RADIUS_CONTROL} px"),
+                                border,
+                                muted_foreground,
+                            ))
+                            .child(metric(
+                                "radius surface",
+                                format!("{RADIUS_SURFACE} px"),
+                                border,
+                                muted_foreground,
+                            ))
+                            .child(metric(
+                                "focus ring",
+                                format!("{FOCUS_RING}"),
+                                border,
+                                muted_foreground,
+                            ))
+                            .child(metric(
+                                "shadow",
+                                format!("{SHADOW}"),
+                                border,
+                                muted_foreground,
+                            ))
+                            .child(metric(
+                                "control size",
+                                format!("{CONTROL_SIZE:?}"),
+                                border,
+                                muted_foreground,
+                            )),
+                    ),
+            )
             .child(self.render_locale(cx))
     }
 }
 
+fn metric(
+    label: &'static str,
+    value: String,
+    border: Hsla,
+    muted_foreground: Hsla,
+) -> impl IntoElement {
+    h_flex()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .border_1()
+        .border_color(border)
+        .text_body()
+        .child(
+            div()
+                .text_color(muted_foreground)
+                .child(SharedString::from(label)),
+        )
+        .child(SharedString::from(value))
+}
+
 fn demo_button(id: &'static str, label: &'static str) -> Button {
-    Button::new(id).w(theme::button_width()).label(label)
+    Button::new(id)
+        .small()
+        .w(theme::button_width())
+        .label(label)
 }
 
 fn section_title(text: String, color: Hsla) -> impl IntoElement {
@@ -500,6 +755,7 @@ fn column_header_demo(muted_foreground: Hsla) -> impl IntoElement {
         .w_full()
         .px_2()
         .gap_2()
+        .text_body()
         .text_color(muted_foreground)
         .child(div().w(theme::compare_marker_column()).flex_none())
         .child(
@@ -568,6 +824,7 @@ fn row(
         .w_full()
         .px_2()
         .gap_2()
+        .text_body()
         .bg(background)
         .text_color(foreground)
         .when(state == DemoRowState::Normal, |this| {

@@ -2,10 +2,10 @@ mod support;
 
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
 
+use fm_core::{CancelToken, JobProgress};
 use fm_fs::FsError;
-use fm_fs::ops::{self, ConflictPolicy};
+use fm_fs::ops::{self, ConflictPolicy, OpContext};
 use fm_fs::{Boundary, Sandbox};
 use support::TempDir;
 
@@ -32,6 +32,44 @@ fn unique_path_uses_sequential_suffixes() {
 }
 
 #[test]
+fn copy_reports_progress_for_each_source() {
+    let temp = TempDir::new("copy-progress");
+    let boundary = temp.boundary();
+    let source_dir = temp.path().join("src");
+    fs::create_dir(&source_dir).expect("source dir");
+    let first = source_dir.join("a.txt");
+    let second = source_dir.join("b.txt");
+    fs::write(&first, b"aaa").expect("write first");
+    fs::write(&second, b"bb").expect("write second");
+    let target = temp.path().join("dst");
+    fs::create_dir(&target).expect("target");
+
+    let cancel = CancelToken::new();
+    let mut reports = Vec::new();
+    let mut report = |progress: JobProgress| reports.push(progress);
+    let mut context = OpContext::new(&cancel, &mut report);
+    let outcome = ops::copy_with(
+        &boundary,
+        &[first, second],
+        &target,
+        ConflictPolicy::Rename,
+        &mut context,
+    )
+    .expect("copy");
+
+    assert_eq!(outcome.files, 2);
+    let last = reports.last().expect("progress");
+    assert_eq!(last.items_total, Some(2));
+    assert_eq!(last.items_done, 2);
+    assert_eq!(last.bytes_done, 5);
+    assert!(
+        reports
+            .windows(2)
+            .all(|pair| pair[0].items_done <= pair[1].items_done)
+    );
+}
+
+#[test]
 fn copy_follows_conflict_policy() {
     let temp = TempDir::new("copy");
     let boundary = temp.boundary();
@@ -52,7 +90,7 @@ fn copy_follows_conflict_policy() {
         source.canonicalize().expect("canonical")
     );
 
-    let cancel = AtomicBool::new(false);
+    let cancel = CancelToken::new();
     let outcome = ops::copy(
         &boundary,
         std::slice::from_ref(&source),
@@ -97,7 +135,7 @@ fn move_follows_conflict_policy() {
     let boundary = temp.boundary();
     let source_dir = temp.path().join("src");
     fs::create_dir(&source_dir).expect("source dir");
-    let cancel = AtomicBool::new(false);
+    let cancel = CancelToken::new();
 
     for (name, target_name) in [
         ("skip.txt", "dst_skip"),
@@ -182,7 +220,7 @@ fn recursive_copy_overwrites_a_non_empty_directory() {
     fs::write(existing.join("old.txt"), b"old").expect("write");
     fs::write(existing.join("nested/old.txt"), b"old").expect("write");
 
-    let cancel = AtomicBool::new(false);
+    let cancel = CancelToken::new();
     let outcome = ops::copy(
         &boundary,
         std::slice::from_ref(&source),
@@ -210,7 +248,7 @@ fn directory_cannot_be_copied_or_moved_into_itself() {
     let source = temp.path().join("src");
     fs::create_dir_all(source.join("inner")).expect("source tree");
     fs::write(source.join("keep.txt"), b"keep").expect("write source");
-    let cancel = AtomicBool::new(false);
+    let cancel = CancelToken::new();
 
     let result = ops::copy(
         &boundary,
@@ -305,7 +343,7 @@ fn overwrite_preserves_destination_when_source_tree_escapes() {
     fs::create_dir_all(&existing).expect("existing tree");
     fs::write(existing.join("old.txt"), b"old").expect("old file");
 
-    let cancel = AtomicBool::new(false);
+    let cancel = CancelToken::new();
     let result = ops::copy(
         &boundary,
         std::slice::from_ref(&source),
@@ -343,7 +381,7 @@ fn copy_does_not_follow_file_links_outside_the_sandbox() {
     let target = sandbox_root.join("dst");
     fs::create_dir(&target).expect("target");
 
-    let cancel = AtomicBool::new(false);
+    let cancel = CancelToken::new();
     let result = ops::copy(
         &boundary,
         std::slice::from_ref(&source),

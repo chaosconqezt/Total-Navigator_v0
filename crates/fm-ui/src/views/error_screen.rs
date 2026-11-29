@@ -2,11 +2,12 @@
 
 use fm_fs::FsError;
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::{button::Button, v_flex};
+use gpui_kit::component::{Sizable as _, button::Button, v_flex};
 use gpui_kit::{Context, FontWeight, IntoElement, ParentElement as _, Styled as _, div};
 
 use crate::app::TotalNavigator;
 use crate::theme;
+use crate::theme::TextToken as _;
 use crate::views::pane_view::error_message;
 
 pub(crate) fn render(error: &FsError, cx: &Context<TotalNavigator>) -> impl IntoElement {
@@ -21,6 +22,7 @@ pub(crate) fn render(error: &FsError, cx: &Context<TotalNavigator>) -> impl Into
         .justify_center()
         .gap_3()
         .p_4()
+        .text_body()
         .child(
             v_flex()
                 .gap_1()
@@ -38,6 +40,7 @@ pub(crate) fn render(error: &FsError, cx: &Context<TotalNavigator>) -> impl Into
         )
         .child(
             Button::new("retry-sandbox")
+                .small()
                 .w(theme::button_width())
                 .label(rust_i18n::t!("common.retry").to_string())
                 .on_click(move |_, _, cx| {
