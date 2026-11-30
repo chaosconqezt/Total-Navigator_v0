@@ -23,6 +23,24 @@ pub fn row_is_marked(marked: &BTreeSet<PathBuf>, entry: &FileEntry) -> bool {
     !entry.is_parent() && marked.contains(entry.path())
 }
 
+/// Предел сессионной памяти источников на вкладку; вытеснение — по давности.
+pub const VIEW_MEMORY_LIMIT: usize = 128;
+
+/// Сессионная память источника: куда вернуть курсор и прокрутку.
+///
+/// Это НЕ отметки: отметки живут в `PaneTab::marked` и переживают навигацию
+/// отдельно. `scroll` — верхняя видимая строка (`uniform_list`), когда её
+/// удалось сохранить; `None` значит восстановить прокрутку по курсору через
+/// `scroll_to_item`. `cursor_index` — прежний номер строки для случая, когда
+/// файла по `cursor` больше нет: позиция сохраняется по индексу, ничего не
+/// выделяется.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ViewMemory {
+    pub cursor: Option<PathBuf>,
+    pub scroll: Option<usize>,
+    pub cursor_index: usize,
+}
+
 /// Как вкладка показывает содержимое каталога.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PaneView {
@@ -71,6 +89,11 @@ pub struct PaneTab {
     view: PaneView,
     history: Vec<PaneSource>,
     history_pos: usize,
+    /// Сессионная память `PaneSource → ViewMemory`, последние
+    /// [`VIEW_MEMORY_LIMIT`]; вытеснение — по давности.
+    view_memory: Vec<(PaneSource, ViewMemory)>,
+    /// Путь курсора, который восстановит `rebuild` после загрузки списка.
+    pending_cursor: Option<PathBuf>,
 }
 
 impl PaneTab {
@@ -95,6 +118,8 @@ impl PaneTab {
             show_hidden: true,
             view: PaneView::List,
             history_pos: 0,
+            view_memory: Vec::new(),
+            pending_cursor: None,
         }
     }
 
@@ -536,15 +561,54 @@ impl PaneTab {
             .map(|parent| PaneSource::Directory(parent.to_path_buf()))
     }
 
+    /// Запомненная память источника.
+    pub fn view_memory(&self, source: &PaneSource) -> Option<&ViewMemory> {
+        self.view_memory
+            .iter()
+            .find(|(remembered, _)| remembered == source)
+            .map(|(_, memory)| memory)
+    }
+
+    /// Сохраняет память текущего источника перед уходом из него.
+    fn remember(&mut self) {
+        let source = self.source.clone();
+        let memory = ViewMemory {
+            cursor: self.current().map(|entry| entry.path().to_path_buf()),
+            // Позицию прокрутки `UniformListScrollHandle` не отдаёт обратно
+            // надёжно; восстановление идёт по курсору через `scroll_to_item`.
+            scroll: None,
+            cursor_index: self.cursor,
+        };
+        // Повторный вход обновляет запись и поднимает её в «свежие».
+        self.view_memory
+            .retain(|(remembered, _)| *remembered != source);
+        self.view_memory.push((source, memory));
+        if self.view_memory.len() > VIEW_MEMORY_LIMIT {
+            let overflow = self.view_memory.len() - VIEW_MEMORY_LIMIT;
+            self.view_memory.drain(0..overflow);
+        }
+    }
+
     fn reset_to(&mut self, source: PaneSource) -> PaneSource {
+        // Запомнить, где мы были, ДО перехода; восстановить — для нового.
+        self.remember();
+        let remembered = self.view_memory(&source).cloned();
+
         self.source = source.clone();
         self.entries.clear();
         self.rows = Rc::new(Vec::new());
-        self.cursor = 0;
         self.clear_range();
         // Отметки переживают навигацию: вернувшись в каталог, пользователь
         // находит прежний набор. Фильтр — транзиентный, он сбрасывается.
         self.filter.clear();
+        // При первом входе памяти нет — обычное поведение. Если запись есть,
+        // восстановить курсор по пути, а при отсутствии пути — по индексу,
+        // ничего не выделяя.
+        self.cursor = remembered
+            .as_ref()
+            .map(|memory| memory.cursor_index)
+            .unwrap_or(0);
+        self.pending_cursor = remembered.and_then(|memory| memory.cursor);
         source
     }
 
@@ -607,11 +671,15 @@ impl PaneTab {
             .collect();
         rows.sort_by(|a, b| self.sort.compare(a, b));
 
-        if let Some(previous) = previous
-            && let Some(index) = rows.iter().position(|entry| entry.path() == previous)
+        // Сначала явно запрошенный восстановленный путь (Back/Forward/вход),
+        // затем прежний путь при пересортировке/фильтре/watcher-reload.
+        let restore = self.pending_cursor.take().or(previous);
+        if let Some(restore) = restore
+            && let Some(index) = rows.iter().position(|entry| entry.path() == restore)
         {
             self.cursor = index;
         }
+        // Если пути нет — позиция сохраняется по индексу (ниже зажимается).
 
         self.rows = Rc::new(rows);
         if self.rows.is_empty() {
@@ -706,5 +774,87 @@ impl Pane {
 
     pub fn previous_tab(&mut self) {
         self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
+    }
+}
+
+#[cfg(test)]
+mod view_memory_tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::entry::EntryKind;
+
+    fn entry(name: &str, path: &str) -> FileEntry {
+        FileEntry::new(name, PathBuf::from(path), EntryKind::File, 0, None)
+    }
+
+    fn pane_a() -> PaneTab {
+        PaneTab::new(PathBuf::from("/a"), PathBuf::from("/a"))
+    }
+
+    #[test]
+    fn back_and_forward_restore_cursor_by_path() {
+        let mut tab = pane_a();
+        // Вход в A, курсор на X.
+        tab.set_entries(vec![
+            entry("x.txt", "/a/x.txt"),
+            entry("y.txt", "/a/y.txt"),
+            entry("z.txt", "/a/z.txt"),
+        ]);
+        tab.set_cursor(0, false);
+        assert_eq!(
+            tab.current().map(|e| e.path()),
+            Some(std::path::Path::new("/a/x.txt"))
+        );
+
+        // Уход в B; по первому входу памяти нет — обычное поведение.
+        tab.enter(PathBuf::from("/b"));
+        tab.set_entries(vec![entry("q.txt", "/b/q.txt")]);
+        assert_eq!(tab.cursor(), 0);
+        // Курсор в B на q.txt (первая строка — синтетическая `..`).
+        tab.set_cursor(1, false);
+
+        // Back в A: курсор снова на X по пути.
+        tab.go_back();
+        tab.set_entries(vec![
+            entry("x.txt", "/a/x.txt"),
+            entry("y.txt", "/a/y.txt"),
+            entry("z.txt", "/a/z.txt"),
+        ]);
+        assert_eq!(
+            tab.current().map(|e| e.path()),
+            Some(std::path::Path::new("/a/x.txt"))
+        );
+
+        // Forward в B: снова B, и память B восстанавливает курсор.
+        tab.go_forward();
+        tab.set_entries(vec![entry("q.txt", "/b/q.txt")]);
+        assert_eq!(
+            tab.current().map(|e| e.path()),
+            Some(std::path::Path::new("/b/q.txt"))
+        );
+    }
+
+    #[test]
+    fn missing_cursor_path_keeps_index_and_marks_nothing() {
+        let mut tab = pane_a();
+        tab.set_entries(vec![
+            entry("x.txt", "/a/x.txt"),
+            entry("y.txt", "/a/y.txt"),
+            entry("z.txt", "/a/z.txt"),
+        ]);
+        // Курсор на X (индекс 0).
+        tab.set_cursor(0, false);
+        let x = PathBuf::from("/a/x.txt");
+
+        tab.enter(PathBuf::from("/b"));
+        tab.set_entries(vec![entry("q.txt", "/b/q.txt")]);
+
+        // Вернулись в A, но X удалён: позиция по прежнему индексу, X не отмечен.
+        tab.go_back();
+        tab.set_entries(vec![entry("y.txt", "/a/y.txt"), entry("z.txt", "/a/z.txt")]);
+        assert_eq!(tab.cursor(), 0);
+        assert!(!tab.marked().contains(&x));
+        assert!(tab.marked().is_empty());
     }
 }

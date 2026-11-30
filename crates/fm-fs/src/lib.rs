@@ -30,7 +30,7 @@ pub use preview::{
 pub use properties::{FileKind, FileProperties, read_attribute_summary, read_properties};
 pub use sandbox::{Sandbox, default_root};
 pub use scanner::{ScanResult, scan_branch, scan_dir};
-pub use size::directory_size;
+pub use size::{directory_size, directory_size_with};
 pub use textfile::{
     FileStamp, LineEnding, TextEncoding, TextFile, WrittenText, decode_file_bytes, detect_encoding,
     file_content_hash, file_stamp, read_text_file, write_text_file,

@@ -10,6 +10,7 @@
 //! обработчики действий и корневой рендер. Поля и владение живут здесь:
 //! сущность одна, подмодули — только зоны чтения.
 
+mod closing;
 mod cursor;
 mod handlers;
 mod jobs;
@@ -135,7 +136,10 @@ pub struct TotalNavigator {
     dir_sizes: Rc<HashMap<PathBuf, u64>>,
     dir_size_pending: Rc<HashSet<PathBuf>>,
     dir_size_queue: VecDeque<PathBuf>,
-    dir_size_active: usize,
+    /// Активные расчёты размера по пути с их токенами отмены (полоса C, I12).
+    dir_size_tokens: std::collections::HashMap<PathBuf, fm_core::CancelToken>,
+    /// Пути под удалением: для них не запускаются новые расчёты, пока операция активна.
+    size_blocked: Vec<PathBuf>,
     /// Карта «имя → время изменения» файлов панели для сравнения панелей.
     /// Строится при чтении каталога, а не на каждый кадр.
     compare_maps: [Rc<HashMap<String, Option<SystemTime>>>; 2],
@@ -341,7 +345,8 @@ impl TotalNavigator {
             dir_sizes: Rc::new(HashMap::new()),
             dir_size_pending: Rc::new(HashSet::new()),
             dir_size_queue: VecDeque::new(),
-            dir_size_active: 0,
+            dir_size_tokens: std::collections::HashMap::new(),
+            size_blocked: Vec::new(),
             compare_maps: [Rc::new(HashMap::new()), Rc::new(HashMap::new())],
             thumbnail_columns: 4,
             thumbnail_images: [Rc::new(HashSet::new()), Rc::new(HashSet::new())],
@@ -401,6 +406,14 @@ impl TotalNavigator {
             }
         });
         poll.detach();
+
+        // Полоса A (I7): перехват закрытия главного окна при активной операции.
+        // Окна F3/F4 независимы — хук ставится только на главное окно.
+        let weak = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |this, cx| this.allow_close(window, cx))
+                .unwrap_or(true)
+        });
 
         this
     }
@@ -522,7 +535,9 @@ impl TotalNavigator {
             Command::CalculateAllSizes => self.calculate_all_sizes(cx),
             Command::ToggleHidden => self.toggle_hidden(cx),
             Command::ShowShowcase => self.toggle_showcase_view(cx),
-            Command::Quit => window.remove_window(),
+            // `remove_window` обходит `on_window_should_close`, поэтому `Quit`
+            // идёт через тот же guard закрытия (полоса A, I7).
+            Command::Quit if self.allow_close(window, cx) => window.remove_window(),
             _ => {}
         }
     }

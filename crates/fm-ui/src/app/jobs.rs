@@ -223,6 +223,13 @@ impl TotalNavigator {
             }
         }
         cx.notify();
+        // Полоса C (I12): после завершения delete снять блокировку расчётов.
+        if job
+            .as_ref()
+            .is_some_and(|job| job.kind() == fm_core::JobKind::Delete)
+        {
+            self.clear_dir_size_blocks(cx);
+        }
         self.start_next_job(cx);
     }
 }

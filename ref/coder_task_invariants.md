@@ -28,13 +28,40 @@ I9 и подписи клавиш в меню — отдельная задач�
 
 **Требования.**
 
-1. Найти в gpui-kit/GPUI штатный способ перехватить закрытие окна (should-close/on-close — точное имя проверить по скиллу). Если перехвата нет — **остановиться** и описать ограничение.
-2. Диалог — штатный `Dialog`/`AlertDialog`, кнопки компактного размера, без самодельных контролов. Текст: «Операция выполняется» / «В очереди N задач». Кнопки: «Отменить и закрыть» (Danger) и «Остаться» (фокус по умолчанию). `Esc` = «Остаться».
-3. «Остаться» возвращает в окно, ничего не отменяет.
-4. «Отменить и закрыть»: очистить `pending_jobs`, вызвать `JobHandle::cancel` у активной задачи. Дальше предпочтительно дождаться её завершения и только потом закрыть окно; если это невозможно без нового состояния — закрывать сразу и честно описать последствия в отчёте. Не оставлять процесс висеть.
-5. Если активной задачи и очереди нет — закрытие без диалога.
-6. Не блокировать закрытие редакторов/просмотрщиков: у них свои правила.
-7. Новые строки — через `rust_i18n::t!` и `crates/fm-ui/locales/ui.yml`.
+1. Перехват закрытия — штатный `window.on_window_should_close(cx, |window, cx| -> bool)` (проверено по gpui-kit, `dialog`/`alert-dialog`; образец `crates/fm-ui/src/views/editor/mod.rs:373-377`, `allow_close` — `views/editor/dialogs.rs:28`). `true` разрешить закрытие, `false` отменить. Слабая ссылка на сущность, `unwrap_or(true)`, если её уже нет. Если версия пакета вдруг не содержит метода — **остановиться**, не изобретать.
+2. **Два пути закрытия — один guard.** Крестик → `on_window_should_close`. `Command::Quit` (`app/mod.rs`, ~525) и `on_quit` (`app/handlers.rs`, ~196) сейчас вызывают `window.remove_window()` — направить через тот же `allow_close`, а не напрямую. `window.has_active_dialog(cx)` — не открывать второй диалог.
+3. Диалог — `window.open_alert_dialog(cx, |alert, _, _| ...)`, `.small()` кнопки, `.w(theme::button_width())`, без самодельных контролов. Не overlay-closable по умолчанию у AlertDialog; `close_button` выключен по умолчанию. Заголовок `dialog.close_guard.title`, описание `dialog.close_guard.running` или `dialog.close_guard.queued`. Кнопки `DialogAction` (Confirm → `on_ok`) «Отменить и закрыть» (`ok_variant(ButtonVariant::Danger)`, `ok_text`) и «Остаться» (`cancel_text`; `DialogClose` → Cancel → `on_cancel`).
+4. **Esc.** `keyboard(true)` по умолчанию: Esc закрывает диалог через Cancel → `on_cancel`. `on_cancel` = «Остаться»: ничего не отменяет, возвращает `true`, закрывает сам алерт; окно не закрывается, задача не трогается. Снаружи это `Esc` = «Остаться». `on_ok`/`on_cancel` возвращают `bool`, `false` держит диалог. Не путать «Esc закрывает диалог» с «Esc закрывает окно».
+5. **Дефолтный фокус.** Штатно `open_dialog`/`open_alert_dialog` фокусирует оболочку диалога; отдельного «default focus = cancel» в API нет. Безопасный дефолт «Остаться» в фокусе делать явно через `FocusHandle` + one-time guard — в проекте уже есть `app::focus_on_open(initial: &Cell<bool>, handle, window, cx)`. Если `Button` не позволяет `.track_focus`/`.focus_handle` — ручная проверка, не выдумывать API.
+6. «Остаться» возвращает в окно, ничего не отменяет.
+7. «Отменить и закрыть»: очистить `pending_jobs`, вызвать `JobHandle::cancel` у активной задачи. Дальше предпочтительно дождаться её завершения и только потом закрыть окно (`close_when_idle` + закрытие в `finish_operation`); если это невозможно без нового состояния — закрывать сразу и честно описать последствия в отчёте. Не оставлять процесс висеть. `JobHandle::cancel` существует.
+8. Если активной задачи и очереди нет — закрытие без диалога.
+9. Не блокировать закрытие редакторов/просмотрщиков: у них свои правила.
+10. Новые строки — через `rust_i18n::t!` и `crates/fm-ui/locales/ui.yml`; `common.cancel` уже есть, для «Остаться» — новый ключ.
+
+**Структура `ui.yml`.** Стиль как в существующем файле: `_version: 2`, плоские разделы, `en`/`ru`, интерполяция `%{name}`. Ключи — под `dialog:`, секция `dialog.close_guard`. Добавить:
+
+```yaml
+dialog:
+  close_guard:
+    title:
+      en: Operation in progress
+      ru: Операция выполняется
+    running:
+      en: An operation is still running. Cancelling stops the remaining work but does not undo changes already made.
+      ru: Операция ещё выполняется. Отмена останавливает остаток, но не откатывает уже сделанное.
+    queued:
+      en: "An operation is still running. %{count} task(s) queued."
+      ru: "Операция ещё выполняется. В очереди задач: %{count}."
+    cancel_and_close:
+      en: Cancel and close
+      ru: Отменить и закрыть
+    stay:
+      en: Stay
+      ru: Остаться
+```
+
+Использование: `rust_i18n::t!("dialog.close_guard.title")`, `t!("dialog.close_guard.queued", count = n)`, `t!("dialog.close_guard.cancel_and_close")`, `t!("dialog.close_guard.stay")`. В отдельном блоке `gpui_component` не нужно. Соблюдать правило `menu_rules`/`i18n`-тестов, ключи не литералами во вьюхе.
 
 **Проверка.** Ручной сценарий: F5 на большом дереве → закрыть окно → «Остаться» → операция идёт; повторить → «Отменить и закрыть» → задача отменена, окно закрыто, процесс завершился. Проверить закрытие при пустой очереди. GUI-тесты и скриншоты не делать.
 

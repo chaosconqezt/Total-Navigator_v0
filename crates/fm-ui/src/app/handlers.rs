@@ -193,8 +193,12 @@ impl TotalNavigator {
         self.toggle_thumbnails(cx);
     }
 
-    fn on_quit(&mut self, _: &Quit, window: &mut Window, _: &mut Context<Self>) {
-        window.remove_window();
+    fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        // `remove_window` обходит `on_window_should_close`, поэтому `Quit`
+        // идёт через тот же guard закрытия (полоса A, I7).
+        if self.allow_close(window, cx) {
+            window.remove_window();
+        }
     }
 
     fn on_new_tab(&mut self, _: &NewTab, _: &mut Window, cx: &mut Context<Self>) {

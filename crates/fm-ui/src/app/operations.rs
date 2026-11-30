@@ -169,6 +169,9 @@ impl TotalNavigator {
 
     fn delete_entries(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let label = rust_i18n::t!("command.delete").to_string();
+        // Полоса C (I12): при постановке delete отменить размеры для удаляемых
+        // путей/потомков и не конкурировать с удалением за диск.
+        self.cancel_dir_sizes_for_delete(&paths);
         self.start_operation(
             JobKind::Delete,
             label,

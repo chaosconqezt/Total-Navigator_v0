@@ -694,6 +694,22 @@ notice:
     en: Changing attributes will be added for this platform later
     ru: Изменение атрибутов для этой платформы добавят позже
 dialog:
+  close_busy:
+    title:
+      en: Close window?
+      ru: Закрыть окно?
+    operation_running:
+      en: Operation in progress
+      ru: Операция выполняется
+    queued:
+      en: "%{count} tasks queued"
+      ru: "В очереди %{count} задач"
+    cancel_and_close:
+      en: Cancel and close
+      ru: Отменить и закрыть
+    stay:
+      en: Stay
+      ru: Остаться
   mask:
     select:
       en: Select by mask
