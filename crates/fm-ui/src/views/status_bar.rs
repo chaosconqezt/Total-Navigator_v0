@@ -2,6 +2,7 @@
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -27,8 +28,9 @@ pub(crate) fn render(app: &TotalNavigator, cx: &mut Context<TotalNavigator>) -> 
     let side = app.state().active();
     let tab = app.state().pane(side).tab();
     let (marked_count, marked_size) = tab.marked_stats();
+    let other_marked = app.state().pane(side.other()).tab().marked_stats().0;
     let summary = if marked_count > 0 {
-        marked_label(marked_count, marked_size)
+        marked_label(marked_count, marked_size, other_marked)
     } else {
         row_count_label(tab.entries().len())
     };
@@ -66,14 +68,58 @@ pub(crate) fn render(app: &TotalNavigator, cx: &mut Context<TotalNavigator>) -> 
             .to_string(),
             _ => snapshot.label,
         };
-        (label, app.busy_cancellable())
+        let fraction = match (snapshot.progress.items_total, snapshot.progress.bytes_total) {
+            (Some(total), _) if total > 0 => {
+                Some((snapshot.progress.items_done as f32 / total as f32 * 100.0).clamp(0.0, 100.0))
+            }
+            (_, Some(total)) if total > 0 => {
+                Some((snapshot.progress.bytes_done as f32 / total as f32 * 100.0).clamp(0.0, 100.0))
+            }
+            _ => None,
+        };
+        let current = snapshot
+            .progress
+            .current
+            .as_deref()
+            .and_then(|path| path.rsplit(['\\', '/']).next())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        (
+            label,
+            current,
+            fraction,
+            app.busy_cancellable(),
+            app.queued_count(),
+        )
     });
     let notice = app.notice().map(|(text, error)| (text.to_owned(), error));
 
-    let right: AnyElement = if let Some((label, cancellable)) = busy {
+    let right: AnyElement = if let Some((label, current, fraction, cancellable, queued)) = busy {
         let mut row = h_flex()
             .gap_2()
-            .child(div().child(SharedString::from(label)));
+            .child(div().flex_none().child(SharedString::from(label)))
+            .child(
+                Progress::new("status-progress")
+                    .small()
+                    .w(theme::progress_width())
+                    .loading(fraction.is_none())
+                    .value(fraction.unwrap_or(0.0)),
+            );
+        if let Some(current) = current {
+            row = row.child(
+                div()
+                    .max_w(theme::progress_current_width())
+                    .min_w_0()
+                    .truncate()
+                    .child(SharedString::from(current)),
+            );
+        }
+        if queued > 0 {
+            row = row.child(div().flex_none().child(SharedString::from(rust_i18n::t!(
+                "status.queued",
+                count = queued
+            ))));
+        }
         if cancellable {
             row = row.child(
                 Button::new("cancel-operation")

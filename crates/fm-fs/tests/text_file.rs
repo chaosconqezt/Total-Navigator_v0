@@ -76,3 +76,16 @@ fn utf8_bom_and_binary_detection() {
         Err(fm_fs::FsError::NotText(_))
     ));
 }
+
+#[test]
+fn content_hash_detects_a_same_length_edit() {
+    let temp = TempDir::new("hash");
+    let path = temp.path().join("same.txt");
+    fs::write(&path, b"abc\n").expect("write");
+    let file = textfile::read_text_file(&temp.boundary(), &path, fm_fs::EDIT_LIMIT).expect("read");
+
+    fs::write(&path, b"abd\n").expect("overwrite with the same length");
+    let current = textfile::file_content_hash(&temp.boundary(), &path).expect("hash");
+
+    assert_ne!(file.hash, current);
+}

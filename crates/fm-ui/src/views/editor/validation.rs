@@ -1,41 +1,106 @@
-//! Автопроверка JSON в редакторе.
+//! Автопроверка структурированных файлов: JSON и TOML.
 
+use std::ops::Range;
+use std::path::Path;
 use std::time::Duration;
 
-use fm_core::json::{self, JsonError};
+use fm_core::json;
+use fm_core::toml_check;
 use gpui_kit::{AppContext as _, Context, Window};
 
 use super::EditorWindow;
 
-/// Состояние автопроверки JSON.
+/// Формат, который проверяется в фоне.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CheckKind {
+    Json,
+    Toml,
+}
+
+impl CheckKind {
+    /// Короткая подпись для шапки и статуса.
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Json => "JSON",
+            Self::Toml => "TOML",
+        }
+    }
+
+    fn for_path(path: &Path) -> Option<Self> {
+        let extension = path.extension()?.to_str()?;
+        if extension.eq_ignore_ascii_case("json") {
+            Some(Self::Json)
+        } else if extension.eq_ignore_ascii_case("toml") {
+            Some(Self::Toml)
+        } else {
+            None
+        }
+    }
+}
+
+/// Ошибка проверки с координатами для шапки и gutter.
 #[derive(Clone, Debug)]
-pub(super) enum JsonStatus {
-    NotJson,
-    Checking,
-    Valid,
-    Invalid(JsonError),
+pub(super) struct CheckError {
+    pub(super) message: String,
+    pub(super) line: usize,
+    pub(super) column: usize,
+    pub(super) range: Range<usize>,
+}
+
+impl From<json::JsonError> for CheckError {
+    fn from(error: json::JsonError) -> Self {
+        Self {
+            message: error.message,
+            line: error.line,
+            column: error.column,
+            range: error.range,
+        }
+    }
+}
+
+impl From<toml_check::TomlError> for CheckError {
+    fn from(error: toml_check::TomlError) -> Self {
+        Self {
+            message: error.message,
+            line: error.line,
+            column: error.column,
+            range: error.range,
+        }
+    }
+}
+
+/// Выше этого размера JSON/TOML не разбирается: полное дерево на 8 МиБ
+/// занимает секунды процессора на каждую правку.
+const CHECK_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Состояние автопроверки текущего файла.
+#[derive(Clone, Debug)]
+pub(super) enum CheckStatus {
+    Unsupported,
+    Checking(CheckKind),
+    Valid(CheckKind),
+    TooLarge(CheckKind),
+    Invalid { kind: CheckKind, error: CheckError },
 }
 
 impl EditorWindow {
-    pub(super) fn is_json_file(&self) -> bool {
-        self.path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+    pub(super) fn check_kind(&self) -> Option<CheckKind> {
+        CheckKind::for_path(&self.path)
     }
 
-    pub(super) fn schedule_json_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_json_file() {
-            if !matches!(self.json, JsonStatus::NotJson) {
-                self.json = JsonStatus::NotJson;
+    pub(super) fn schedule_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(kind) = self.check_kind() else {
+            if !matches!(self.check, CheckStatus::Unsupported) {
+                self.check = CheckStatus::Unsupported;
                 self.apply_gutter(cx);
             }
             return;
-        }
+        };
 
-        self.json_generation = self.json_generation.wrapping_add(1);
-        let generation = self.json_generation;
-        if !matches!(self.json, JsonStatus::Checking) {
-            self.json = JsonStatus::Checking;
+        self.check_generation = self.check_generation.wrapping_add(1);
+        let generation = self.check_generation;
+        if !matches!(self.check, CheckStatus::Checking(current) if current == kind) {
+            self.check = CheckStatus::Checking(kind);
             self.apply_gutter(cx);
             cx.notify();
         }
@@ -45,41 +110,52 @@ impl EditorWindow {
                 .timer(Duration::from_millis(250))
                 .await;
             this.update_in(cx, |this, window, cx| {
-                if this.json_generation != generation {
+                if this.check_generation != generation {
                     return;
                 }
-                this.start_json_check(window, cx);
+                this.start_check(window, cx);
             })
             .ok();
         })
         .detach();
     }
 
-    pub(super) fn start_json_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_json_file() {
-            self.json = JsonStatus::NotJson;
+    pub(super) fn start_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(kind) = self.check_kind() else {
+            self.check = CheckStatus::Unsupported;
             self.apply_gutter(cx);
             return;
-        }
+        };
 
-        self.json_generation = self.json_generation.wrapping_add(1);
-        let generation = self.json_generation;
-        self.json = JsonStatus::Checking;
+        self.check_generation = self.check_generation.wrapping_add(1);
+        let generation = self.check_generation;
+        let text = self.editor.read(cx).value();
+        if text.len() > CHECK_LIMIT {
+            self.check = CheckStatus::TooLarge(kind);
+            self.apply_gutter(cx);
+            cx.notify();
+            return;
+        }
+        self.check = CheckStatus::Checking(kind);
         self.apply_gutter(cx);
         cx.notify();
 
-        let text = self.editor.read(cx).value();
-        let task = cx.background_spawn(async move { json::validate(&text) });
+        let task = cx.background_spawn(async move {
+            match kind {
+                CheckKind::Json => json::validate(&text).map_err(CheckError::from),
+                CheckKind::Toml => toml_check::validate(&text).map_err(CheckError::from),
+            }
+        });
 
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, _window, cx| {
-                if this.json_generation != generation {
+                if this.check_generation != generation {
                     return;
                 }
-                this.json = match result {
-                    Ok(()) => JsonStatus::Valid,
-                    Err(error) => JsonStatus::Invalid(error),
+                this.check = match result {
+                    Ok(()) => CheckStatus::Valid(kind),
+                    Err(error) => CheckStatus::Invalid { kind, error },
                 };
                 this.apply_gutter(cx);
                 cx.notify();

@@ -9,5 +9,6 @@ fm-core.workspace = true
 fm-fs.workspace = true
 gpui-kit.workspace = true
 gpui-kit-theme.workspace = true
+jiff.workspace = true
 rust-i18n.workspace = true
 sys-locale.workspace = true

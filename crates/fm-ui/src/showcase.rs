@@ -3,6 +3,7 @@
 use gpui_kit::component::breadcrumb::{Breadcrumb, BreadcrumbItem};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
@@ -14,8 +15,10 @@ use gpui_kit::{
     AppContext as _, Context, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Render, SharedString, Styled as _, Window, div,
 };
+use gpui_kit_theme::roles::RowLook;
 use gpui_kit_theme::{
-    CONTROL_SIZE, FOCUS_RING, RADIUS_CONTROL, RADIUS_SURFACE, ROW_HEIGHT, SHADOW,
+    CONTROL_SIZE, CURSOR_BAR, FOCUS_RING, MARK_BAR, MARK_SLOT, Palette, RADIUS_CONTROL,
+    RADIUS_SURFACE, ROW_HEIGHT, SHADOW,
 };
 
 use crate::theme;
@@ -68,30 +71,40 @@ impl Showcase {
 impl Render for Showcase {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let palette = theme::palette(theme);
+        let palette = theme::palette(cx);
         let background = theme.background;
         let foreground = theme.foreground;
-        let muted = theme.muted;
         let muted_foreground = theme.muted_foreground;
         let border = theme.border;
         let radius = theme.radius;
         let selection = theme::selection_background(&palette);
-        let cursor = theme::cursor_background(&palette, true);
-        let marked = theme::marked_background(&palette);
+        let cursor = theme::row_background(
+            RowLook {
+                cursor: true,
+                active: true,
+                ..RowLook::default()
+            },
+            &palette,
+        );
+        let mark = theme::mark_color(&palette);
         let folder_icon = theme::folder_icon(&palette);
         let file_icon = theme::file_icon(&palette);
         let missing = theme::compare_missing(&palette);
         let newer = theme::compare_newer(&palette);
         let mode = theme.mode;
         let row_colors = RowColors {
+            palette,
             background,
-            foreground,
-            muted,
             muted_foreground,
-            cursor,
-            cursor_foreground: theme::cursor_foreground(&palette, true),
-            marked,
-            marked_foreground: theme::marked_foreground(&palette),
+            hover: theme::row_background(
+                RowLook {
+                    hover: true,
+                    active: true,
+                    ..RowLook::default()
+                },
+                &palette,
+            ),
+            usage: theme::usage_bar(&palette),
             folder_icon,
             file_icon,
             missing,
@@ -286,7 +299,7 @@ impl Render for Showcase {
                                 muted_foreground,
                             ))
                             .child(swatch("cursor", cursor, border, radius, muted_foreground))
-                            .child(swatch("marked", marked, border, radius, muted_foreground))
+                            .child(swatch("mark", mark, border, radius, muted_foreground))
                             .child(swatch(
                                 "folder icon",
                                 folder_icon,
@@ -424,6 +437,31 @@ impl Render for Showcase {
                 v_flex()
                     .gap_2()
                     .child(section_title(
+                        rust_i18n::t!("showcase.progress").to_string(),
+                        muted_foreground,
+                    ))
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                Progress::new("showcase-progress")
+                                    .small()
+                                    .value(62.0)
+                                    .w(theme::progress_width()),
+                            )
+                            .child(
+                                Progress::new("showcase-progress-loading")
+                                    .small()
+                                    .loading(true)
+                                    .w(theme::progress_width()),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(section_title(
                         rust_i18n::t!("showcase.inputs").to_string(),
                         muted_foreground,
                     ))
@@ -467,6 +505,7 @@ impl Render for Showcase {
                         rust_i18n::t!("showcase.rows").to_string(),
                         muted_foreground,
                     ))
+                    .child(row_state_strip(row_colors))
                     .child(
                         v_flex()
                             .border_1()
@@ -475,58 +514,88 @@ impl Render for Showcase {
                             .overflow_hidden()
                             .child(column_header_demo(muted_foreground))
                             .child(row(
-                                IconName::Folder,
-                                "Documents",
-                                "4.2 MB",
-                                "2026-11-28 14:32",
-                                DemoRowState::Cursor,
                                 row_colors,
-                                None,
+                                DemoRow {
+                                    icon: IconName::Folder,
+                                    name: "Documents",
+                                    size: "4.2 MB",
+                                    modified: "2026-11-28 14:32",
+                                    state: DemoRowState::CursorMarked,
+                                    usage: Some(0.72),
+                                    compare: None,
+                                },
                             ))
                             .child(row(
-                                IconName::File,
-                                "notes.txt",
-                                "1.2 KB",
-                                "2026-11-28 11:02",
-                                DemoRowState::InactiveCursor,
                                 row_colors,
-                                None,
+                                DemoRow {
+                                    icon: IconName::File,
+                                    name: "notes.txt",
+                                    size: "1.2 KB",
+                                    modified: "2026-11-28 11:02",
+                                    state: DemoRowState::InactiveMarked,
+                                    usage: None,
+                                    compare: None,
+                                },
                             ))
                             .child(row(
-                                IconName::File,
-                                "report-final.pdf",
-                                "4.8 MB",
-                                "2026-11-27 18:45",
-                                DemoRowState::Marked,
                                 row_colors,
-                                None,
+                                DemoRow {
+                                    icon: IconName::File,
+                                    name: "report-final.pdf",
+                                    size: "4.8 MB",
+                                    modified: "2026-11-27 18:45",
+                                    state: DemoRowState::Marked,
+                                    usage: None,
+                                    compare: None,
+                                },
                             ))
                             .child(row(
-                                IconName::File,
-                                "readme.md",
-                                "812 B",
-                                "2026-11-26 09:10",
-                                DemoRowState::Normal,
                                 row_colors,
-                                None,
+                                DemoRow {
+                                    icon: IconName::File,
+                                    name: "hover.txt",
+                                    size: "812 B",
+                                    modified: "2026-11-26 09:10",
+                                    state: DemoRowState::Hover,
+                                    usage: None,
+                                    compare: None,
+                                },
                             ))
                             .child(row(
-                                IconName::File,
-                                "missing-in-other.txt",
-                                "2.1 KB",
-                                "2026-11-28 15:10",
-                                DemoRowState::Normal,
                                 row_colors,
-                                Some(("≠", row_colors.missing)),
+                                DemoRow {
+                                    icon: IconName::File,
+                                    name: "readme.md",
+                                    size: "1.4 KB",
+                                    modified: "2026-11-26 09:10",
+                                    state: DemoRowState::Normal,
+                                    usage: None,
+                                    compare: None,
+                                },
                             ))
                             .child(row(
-                                IconName::File,
-                                "newer-than-other.txt",
-                                "3.4 KB",
-                                "2026-11-28 16:05",
-                                DemoRowState::Normal,
                                 row_colors,
-                                Some(("↑", row_colors.newer)),
+                                DemoRow {
+                                    icon: IconName::File,
+                                    name: "missing-in-other.txt",
+                                    size: "2.1 KB",
+                                    modified: "2026-11-28 15:10",
+                                    state: DemoRowState::Normal,
+                                    usage: None,
+                                    compare: Some(("≠", row_colors.missing)),
+                                },
+                            ))
+                            .child(row(
+                                row_colors,
+                                DemoRow {
+                                    icon: IconName::File,
+                                    name: "newer-than-other.txt",
+                                    size: "3.4 KB",
+                                    modified: "2026-11-28 16:05",
+                                    state: DemoRowState::Normal,
+                                    usage: None,
+                                    compare: Some(("↑", row_colors.newer)),
+                                },
                             )),
                     ),
             )
@@ -553,8 +622,32 @@ impl Render for Showcase {
                                 muted_foreground,
                             ))
                             .child(density_box(
+                                "toolbar_height()",
+                                theme::toolbar_height(),
+                                border,
+                                muted_foreground,
+                            ))
+                            .child(density_box(
+                                "toolbar_control_size()",
+                                theme::toolbar_control_size(),
+                                border,
+                                muted_foreground,
+                            ))
+                            .child(density_box(
                                 "column_header_height()",
                                 theme::column_header_height(),
+                                border,
+                                muted_foreground,
+                            ))
+                            .child(density_box(
+                                "thumbnail_row_height()",
+                                theme::thumbnail_row_height(),
+                                border,
+                                muted_foreground,
+                            ))
+                            .child(density_box(
+                                "thumbnail_image_height()",
+                                theme::thumbnail_image_height(),
                                 border,
                                 muted_foreground,
                             ))
@@ -590,6 +683,12 @@ impl Render for Showcase {
                                 muted_foreground,
                             ))
                             .child(metric(
+                                "thumbnail cell width",
+                                format!("{:.2} rem", theme::thumbnail_cell_width().0),
+                                border,
+                                muted_foreground,
+                            ))
+                            .child(metric(
                                 "encoding width",
                                 format!("{:.2} rem", theme::encoding_select_width().0),
                                 border,
@@ -602,8 +701,38 @@ impl Render for Showcase {
                                 muted_foreground,
                             ))
                             .child(metric(
+                                "progress width",
+                                format!("{:.2} rem", theme::progress_width().0),
+                                border,
+                                muted_foreground,
+                            ))
+                            .child(metric(
+                                "progress file width",
+                                format!("{:.2} rem", theme::progress_current_width().0),
+                                border,
+                                muted_foreground,
+                            ))
+                            .child(metric(
+                                "properties width",
+                                format!("{:.2} rem", theme::properties_width().0),
+                                border,
+                                muted_foreground,
+                            ))
+                            .child(metric(
+                                "mass rename width",
+                                format!("{:.2} rem", theme::mass_rename_width().0),
+                                border,
+                                muted_foreground,
+                            ))
+                            .child(metric(
                                 "color panel width",
                                 format!("{:.2} rem", theme::color_panel_width().0),
+                                border,
+                                muted_foreground,
+                            ))
+                            .child(metric(
+                                "search count width",
+                                format!("{:.2} rem", theme::search_count_width().0),
                                 border,
                                 muted_foreground,
                             ))
@@ -615,6 +744,23 @@ impl Render for Showcase {
                                     theme::EDITOR_ZOOM_STEPS
                                         [theme::EDITOR_ZOOM_STEPS.len().saturating_sub(1)]
                                 ),
+                                border,
+                                muted_foreground,
+                            ))
+                            .child(metric(
+                                "viewer zoom",
+                                format!(
+                                    "{}–{}%",
+                                    theme::VIEWER_ZOOM_STEPS[0],
+                                    theme::VIEWER_ZOOM_STEPS
+                                        [theme::VIEWER_ZOOM_STEPS.len().saturating_sub(1)]
+                                ),
+                                border,
+                                muted_foreground,
+                            ))
+                            .child(metric(
+                                "viewer h-limit",
+                                format!("{:.0} px", theme::VIEWER_H_LIMIT),
                                 border,
                                 muted_foreground,
                             ))
@@ -727,14 +873,11 @@ fn swatch(
 
 #[derive(Clone, Copy)]
 struct RowColors {
+    palette: Palette,
     background: Hsla,
-    foreground: Hsla,
-    muted: Hsla,
     muted_foreground: Hsla,
-    cursor: Hsla,
-    cursor_foreground: Hsla,
-    marked: Hsla,
-    marked_foreground: Hsla,
+    hover: Hsla,
+    usage: Hsla,
     folder_icon: Hsla,
     file_icon: Hsla,
     missing: Hsla,
@@ -744,9 +887,65 @@ struct RowColors {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DemoRowState {
     Normal,
+    Hover,
     Cursor,
     InactiveCursor,
     Marked,
+    CursorMarked,
+    InactiveMarked,
+}
+
+impl DemoRowState {
+    fn look(self) -> RowLook {
+        match self {
+            Self::Normal => RowLook {
+                active: true,
+                ..RowLook::default()
+            },
+            Self::Hover => RowLook {
+                hover: true,
+                active: true,
+                ..RowLook::default()
+            },
+            Self::Cursor => RowLook {
+                cursor: true,
+                active: true,
+                ..RowLook::default()
+            },
+            Self::InactiveCursor => RowLook {
+                cursor: true,
+                active: false,
+                ..RowLook::default()
+            },
+            Self::Marked => RowLook {
+                marked: true,
+                active: true,
+                ..RowLook::default()
+            },
+            Self::CursorMarked => RowLook {
+                cursor: true,
+                marked: true,
+                active: true,
+                ..RowLook::default()
+            },
+            Self::InactiveMarked => RowLook {
+                cursor: true,
+                marked: true,
+                active: false,
+                ..RowLook::default()
+            },
+        }
+    }
+}
+
+struct DemoRow {
+    icon: IconName,
+    name: &'static str,
+    size: &'static str,
+    modified: &'static str,
+    state: DemoRowState,
+    usage: Option<f32>,
+    compare: Option<(&'static str, Hsla)>,
 }
 
 fn column_header_demo(muted_foreground: Hsla) -> impl IntoElement {
@@ -758,6 +957,7 @@ fn column_header_demo(muted_foreground: Hsla) -> impl IntoElement {
         .text_body()
         .text_color(muted_foreground)
         .child(div().w(theme::compare_marker_column()).flex_none())
+        .child(div().w(MARK_SLOT).flex_none())
         .child(
             div()
                 .flex_1()
@@ -779,27 +979,96 @@ fn column_header_demo(muted_foreground: Hsla) -> impl IntoElement {
         )
 }
 
-fn row(
-    icon: IconName,
-    name: &'static str,
-    size: &'static str,
-    modified: &'static str,
-    state: DemoRowState,
-    colors: RowColors,
-    compare: Option<(&'static str, Hsla)>,
-) -> impl IntoElement {
-    let (background, foreground) = match state {
-        DemoRowState::Cursor => (colors.cursor, colors.cursor_foreground),
-        DemoRowState::InactiveCursor => (colors.muted, colors.foreground),
-        DemoRowState::Marked => (colors.marked, colors.marked_foreground),
-        DemoRowState::Normal => (colors.background, colors.foreground),
-    };
-    let metadata = if state == DemoRowState::Normal {
+fn row_state_strip(colors: RowColors) -> impl IntoElement {
+    let states = [
+        ("cursor", DemoRowState::Cursor),
+        ("inactive", DemoRowState::InactiveCursor),
+        ("marked", DemoRowState::Marked),
+        ("cursor+marked", DemoRowState::CursorMarked),
+        ("inactive+marked", DemoRowState::InactiveMarked),
+        ("hover", DemoRowState::Hover),
+    ];
+
+    h_flex().gap_2().children(states.map(|(label, state)| {
+        let look = state.look();
+        let background = theme::row_background(look, &colors.palette);
+        let foreground = theme::row_foreground(look, &colors.palette);
+        let bar = (look.cursor && look.active).then(|| theme::cursor_bar(&colors.palette));
+        let mark_bar = theme::mark_bar(look, &colors.palette);
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_1()
+            .child(
+                h_flex()
+                    .relative()
+                    .h(theme::row_height())
+                    .w_full()
+                    .px_2()
+                    .gap_2()
+                    .text_body()
+                    .bg(background)
+                    .text_color(foreground)
+                    .when_some(bar, |this, color| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left_0()
+                                .w(CURSOR_BAR)
+                                .bg(color),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .w(theme::compare_marker_column())
+                            .flex_none()
+                            .justify_center(),
+                    )
+                    .child(
+                        h_flex()
+                            .w(MARK_SLOT)
+                            .h_full()
+                            .flex_none()
+                            .items_center()
+                            .when_some(mark_bar, |this, color| {
+                                this.child(div().w(MARK_BAR).h_full().bg(color))
+                            }),
+                    )
+                    .child(div().min_w_0().truncate().child(SharedString::from(label))),
+            )
+            .child(
+                div()
+                    .text_color(colors.muted_foreground)
+                    .child(SharedString::from(label)),
+            )
+    }))
+}
+
+fn row(colors: RowColors, demo: DemoRow) -> impl IntoElement {
+    let DemoRow {
+        icon,
+        name,
+        size,
+        modified,
+        state,
+        usage,
+        compare,
+    } = demo;
+    let look = state.look();
+    let background = theme::row_background(look, &colors.palette);
+    let foreground = theme::row_foreground(look, &colors.palette);
+    let name_foreground = theme::row_name_foreground(look, &colors.palette);
+    let is_cursor = look.cursor;
+    let is_marked = look.marked;
+    let is_normal = !is_cursor && !is_marked;
+    let metadata = if is_normal {
         colors.muted_foreground
     } else {
         foreground
     };
-    let icon_color = if state == DemoRowState::Normal {
+    let icon_color = if is_normal {
         if matches!(icon, IconName::Folder) {
             colors.folder_icon
         } else {
@@ -809,27 +1078,53 @@ fn row(
         foreground
     };
     let name_color = match compare {
-        Some((_, color)) if state == DemoRowState::Normal => color,
-        _ => foreground,
+        Some((_, color)) if is_normal => color,
+        _ => name_foreground,
     };
     let marker = compare.map(|(marker, _)| marker).unwrap_or("");
     let marker_color = match compare {
-        Some((_, color)) if state == DemoRowState::Normal => color,
+        Some((_, color)) if is_normal => color,
         Some(_) => foreground,
         None => colors.muted_foreground,
     };
+    let mark_bar = theme::mark_bar(look, &colors.palette);
+    let cursor_bar = (is_cursor && look.active).then(|| theme::cursor_bar(&colors.palette));
 
     h_flex()
         .h(theme::row_height())
         .w_full()
+        .relative()
         .px_2()
         .gap_2()
         .text_body()
         .bg(background)
+        .border_1()
+        .border_color(colors.background.opacity(0.0))
         .text_color(foreground)
-        .when(state == DemoRowState::Normal, |this| {
-            this.hover(|style| style.bg(colors.muted))
+        .when_some(cursor_bar, |this, color| {
+            this.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .w(CURSOR_BAR)
+                    .bg(color),
+            )
         })
+        .when_some(usage, |this, fraction| {
+            this.child(
+                h_flex()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .child(div().h_full().flex_grow(fraction).bg(colors.usage))
+                    .child(div().h_full().flex_grow((1.0 - fraction).max(0.0))),
+            )
+        })
+        .when(is_normal, |this| this.hover(|style| style.bg(colors.hover)))
         .child(
             h_flex()
                 .w(theme::compare_marker_column())
@@ -837,6 +1132,16 @@ fn row(
                 .justify_center()
                 .text_color(marker_color)
                 .child(SharedString::from(marker)),
+        )
+        .child(
+            h_flex()
+                .w(MARK_SLOT)
+                .h_full()
+                .flex_none()
+                .items_center()
+                .when_some(mark_bar, |this, color| {
+                    this.child(div().w(MARK_BAR).h_full().bg(color))
+                }),
         )
         .child(Icon::new(icon).text_color(icon_color))
         .child(

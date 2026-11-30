@@ -3,6 +3,7 @@
 //! Операции синхронные и рассчитаны на вызов из фонового исполнителя GPUI;
 //! копирование и перенос проверяют флаг отмены между файлами.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -48,6 +49,23 @@ impl<'a> OpContext<'a> {
         self.report();
     }
 
+    /// Добавляет элементы к общему счёту операции.
+    ///
+    /// Счётчики растут по мере обхода источников: каталог сначала измеряется,
+    /// затем копируется, поэтому полоса прогресса знает и число файлов, и байты.
+    pub fn add_total(&mut self, items: u64, bytes: u64) {
+        *self.progress.items_total.get_or_insert(0) += items;
+        *self.progress.bytes_total.get_or_insert(0) += bytes;
+        self.report();
+    }
+
+    /// Засчитывает сразу несколько готовых элементов (пропуск, rename).
+    pub fn advance(&mut self, items: u64, bytes: u64) {
+        self.progress.items_done += items;
+        self.progress.bytes_done += bytes;
+        self.report();
+    }
+
     pub fn begin_item(&mut self, path: &Path) {
         self.progress.current = Some(crate::platform::display_path(path));
         self.report();
@@ -70,6 +88,9 @@ pub struct OpOutcome {
     pub dirs: usize,
     pub bytes: u64,
     pub skipped: usize,
+    /// Источники, которые при переносе остались на месте из-за пропусков:
+    /// удалять их нельзя, иначе пропущенный элемент исчезнет с обоих дисков.
+    pub kept_sources: usize,
 }
 
 impl OpOutcome {
@@ -77,6 +98,8 @@ impl OpOutcome {
         self.files += other.files;
         self.dirs += other.dirs;
         self.bytes += other.bytes;
+        self.skipped += other.skipped;
+        self.kept_sources += other.kept_sources;
     }
 
     pub fn items(&self) -> usize {
@@ -111,21 +134,79 @@ pub fn create_file(boundary: &Boundary, path: impl AsRef<Path>) -> Result<PathBu
 }
 
 /// Переименовывает элемент; каталог назначения должен существовать.
+///
+/// Регистр в имени назначения сохраняется: цель сравнивается с источником по
+/// каноническому пути, поэтому `readme.txt` → `README.txt` — это переименование,
+/// а не конфликт с самим собой.
 pub fn rename(
     boundary: &Boundary,
     from: impl AsRef<Path>,
     to: impl AsRef<Path>,
 ) -> Result<PathBuf, FsError> {
-    let from = boundary.existing(from)?;
-    let to = boundary.resolve(to)?;
-    if to.exists() {
-        return Err(FsError::Io {
-            path: to,
-            message: "destination already exists".to_string(),
-        });
+    let from = boundary.entry(from)?;
+    let to = boundary.target(to)?;
+    match std::fs::symlink_metadata(&to) {
+        Ok(_) if !same_path(&from, &to) => {
+            return Err(FsError::Io {
+                path: to,
+                message: "destination already exists".to_string(),
+            });
+        }
+        Ok(_) if to == from => return Ok(to),
+        Ok(_) => {
+            // Смена только регистра: прямой rename на нечувствительной к
+            // регистру ФС может остаться незамеченным, поэтому идём через
+            // временное имя в том же каталоге.
+            let Some(parent) = to.parent() else {
+                return Err(FsError::Io {
+                    path: to,
+                    message: "destination has no parent".to_string(),
+                });
+            };
+            let temporary = temporary_path(parent);
+            std::fs::rename(&from, &temporary).map_err(|error| FsError::io(&from, &error))?;
+            if let Err(error) = std::fs::rename(&temporary, &to) {
+                let _ = std::fs::rename(&temporary, &from);
+                return Err(FsError::io(&to, &error));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::rename(&from, &to).map_err(|error| FsError::io(&from, &error))?;
+        }
+        Err(error) => return Err(FsError::io(&to, &error)),
     }
-    std::fs::rename(&from, &to).map_err(|error| FsError::io(&from, &error))?;
     Ok(to)
+}
+
+/// Переименовывает пакет элементов по готовому плану.
+///
+/// План уже проверен на коллизии, поэтому операция просто идёт построчно и
+/// останавливается на первой ошибке: частичный результат виден в панели, а
+/// ошибка уходит в статусную строку.
+pub fn rename_many(
+    boundary: &Boundary,
+    plan: &[(PathBuf, PathBuf)],
+    context: &mut OpContext<'_>,
+) -> Result<OpOutcome, FsError> {
+    context.set_total(plan.len());
+    let mut outcome = OpOutcome::default();
+
+    for (from, to) in plan {
+        context.check()?;
+        let source = boundary.entry(from)?;
+        let metadata =
+            std::fs::symlink_metadata(&source).map_err(|error| FsError::io(&source, &error))?;
+        context.begin_item(&source);
+        rename(boundary, &source, to)?;
+        if metadata.is_dir() {
+            outcome.dirs += 1;
+        } else {
+            outcome.files += 1;
+        }
+        context.advance(1, 0);
+    }
+
+    Ok(outcome)
 }
 
 /// Копирует элементы в каталог `target_dir` с выбранной политикой конфликтов.
@@ -151,28 +232,21 @@ pub fn copy_with(
 ) -> Result<OpOutcome, FsError> {
     let target_dir = boundary.directory(target_dir)?;
     let mut outcome = OpOutcome::default();
-    context.set_total(sources.len());
 
     for source in sources {
         context.check()?;
-        let source = boundary.existing(source)?;
-        context.begin_item(&source);
-        let before = outcome.bytes;
+        // Копируется сама запись: ссылку переносим ссылкой, не раскрывая цель.
+        let source = boundary.entry(source)?;
+        let (items, bytes) = measure_source(&source);
+        context.add_total(items, bytes);
 
         let Some(destination) = destination_for(&target_dir, &source, policy)? else {
             outcome.skipped += 1;
-            context.finish_item(0);
+            context.advance(items, bytes);
             continue;
         };
         ensure_not_into_itself(&source, &destination)?;
-        copy_entry(
-            boundary,
-            &source,
-            &destination,
-            context.cancel_token(),
-            &mut outcome,
-        )?;
-        context.finish_item(outcome.bytes.saturating_sub(before));
+        copy_entry(boundary, &source, &destination, context, &mut outcome)?;
     }
 
     Ok(outcome)
@@ -201,16 +275,19 @@ pub fn move_entries_with(
 ) -> Result<OpOutcome, FsError> {
     let target_dir = boundary.directory(target_dir)?;
     let mut outcome = OpOutcome::default();
-    context.set_total(sources.len());
 
     for source in sources {
         context.check()?;
-        let source = boundary.existing(source)?;
+        // Перенос работает с самой записью: ссылка должна переехать ссылкой,
+        // а не утащить за собой цель.
+        let source = boundary.entry(source)?;
+        let (items, bytes) = measure_source(&source);
+        context.add_total(items, bytes);
         context.begin_item(&source);
-        let before = outcome.bytes;
+
         let Some(destination) = destination_for(&target_dir, &source, policy)? else {
             outcome.skipped += 1;
-            context.finish_item(0);
+            context.advance(items, bytes);
             continue;
         };
         ensure_not_into_itself(&source, &destination)?;
@@ -219,7 +296,7 @@ pub fn move_entries_with(
         // не существует и `is_dir`/`metadata` дали бы ложный результат.
         let metadata =
             std::fs::symlink_metadata(&source).map_err(|error| FsError::io(&source, &error))?;
-        let overwrite = policy == ConflictPolicy::Overwrite && destination.exists();
+        let overwrite = policy == ConflictPolicy::Overwrite && entry_exists(&destination);
 
         if overwrite {
             let Some(parent) = destination.parent() else {
@@ -238,45 +315,53 @@ pub fn move_entries_with(
                         return Err(error);
                     }
                     record_metadata(&mut outcome, &metadata);
+                    context.advance(items, bytes);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
-                    let mut copied = OpOutcome::default();
-                    copy_entry(
-                        boundary,
-                        &source,
-                        &destination,
-                        context.cancel_token(),
-                        &mut copied,
-                    )?;
-                    remove_one(&source)?;
-                    outcome.add(copied);
+                    move_across_devices(boundary, &source, &destination, context, &mut outcome)?;
                 }
                 Err(error) => return Err(FsError::io(&source, &error)),
             }
-            context.finish_item(outcome.bytes.saturating_sub(before));
             continue;
         }
 
         match std::fs::rename(&source, &destination) {
-            Ok(()) => record_metadata(&mut outcome, &metadata),
+            Ok(()) => {
+                record_metadata(&mut outcome, &metadata);
+                context.advance(items, bytes);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
-                let mut copied = OpOutcome::default();
-                copy_entry(
-                    boundary,
-                    &source,
-                    &destination,
-                    context.cancel_token(),
-                    &mut copied,
-                )?;
-                remove_one(&source)?;
-                outcome.add(copied);
+                move_across_devices(boundary, &source, &destination, context, &mut outcome)?;
             }
             Err(error) => return Err(FsError::io(&source, &error)),
         }
-        context.finish_item(outcome.bytes.saturating_sub(before));
     }
 
     Ok(outcome)
+}
+
+/// Перенос между дисками: копия, затем удаление источника.
+///
+/// Источник удаляется только при полной копии. Если внутри дерева что-то
+/// пропущено (занятый файл, нет прав, не создалась ссылка), источник остаётся
+/// целиком: иначе пропущенный элемент не существовал бы ни в копии, ни в
+/// исходном дереве.
+fn move_across_devices(
+    boundary: &Boundary,
+    source: &Path,
+    destination: &Path,
+    context: &mut OpContext<'_>,
+    outcome: &mut OpOutcome,
+) -> Result<(), FsError> {
+    let mut copied = OpOutcome::default();
+    let report = copy_entry(boundary, source, destination, context, &mut copied)?;
+    if report.root && report.skipped == 0 {
+        remove_one(source)?;
+    } else {
+        outcome.kept_sources += 1;
+    }
+    outcome.add(copied);
+    Ok(())
 }
 
 /// Находит элементы, чьи имена уже заняты в каталоге назначения.
@@ -290,7 +375,7 @@ pub fn find_conflicts(
 
     for source in sources {
         let source = boundary.existing(source)?;
-        if target_candidate(&target_dir, &source)?.exists() {
+        if entry_exists(&target_candidate(&target_dir, &source)?) {
             conflicts.push(source);
         }
     }
@@ -316,13 +401,13 @@ pub fn delete_with(
     context: &mut OpContext<'_>,
 ) -> Result<OpOutcome, FsError> {
     let mut outcome = OpOutcome::default();
-    context.set_total(paths.len());
 
     for path in paths {
         context.check()?;
-        let path = boundary.existing(path)?;
+        let path = boundary.entry(path)?;
+        let (items, bytes) = measure_source(&path);
+        context.add_total(items, bytes);
         context.begin_item(&path);
-        let before = outcome.bytes;
         let metadata =
             std::fs::symlink_metadata(&path).map_err(|error| FsError::io(&path, &error))?;
         trash::delete(&path).map_err(|error| FsError::Io {
@@ -330,7 +415,7 @@ pub fn delete_with(
             message: error.to_string(),
         })?;
         record_metadata(&mut outcome, &metadata);
-        context.finish_item(outcome.bytes.saturating_sub(before));
+        context.advance(items, bytes);
     }
     Ok(outcome)
 }
@@ -350,6 +435,10 @@ pub fn write_text(
 }
 
 /// Атомарно пишет байты в существующий файл.
+///
+/// Временный файл получает права исходного, иначе сохранение из редактора
+/// снимало бы с файла «только чтение». `sync_all` доводит содержимое до диска,
+/// чтобы сбой питания не оставил нулевой файл при уже удалённом бэкапе.
 pub(crate) fn write_bytes_at(path: &Path, contents: &[u8]) -> Result<(), FsError> {
     let Some(parent) = path.parent() else {
         return Err(FsError::Io {
@@ -357,8 +446,21 @@ pub(crate) fn write_bytes_at(path: &Path, contents: &[u8]) -> Result<(), FsError
             message: "file has no parent".to_string(),
         });
     };
+    let permissions = std::fs::metadata(path)
+        .ok()
+        .map(|metadata| metadata.permissions());
     let temporary = temporary_path(parent);
-    if let Err(error) = std::fs::write(&temporary, contents) {
+    let written = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&temporary)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        drop(file);
+        if let Some(permissions) = permissions {
+            std::fs::set_permissions(&temporary, permissions)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = written {
         cleanup(&temporary);
         return Err(FsError::io(path, &error));
     }
@@ -372,7 +474,7 @@ pub(crate) fn write_bytes_at(path: &Path, contents: &[u8]) -> Result<(), FsError
 /// Свободное имя в каталоге: `report (2).txt` при занятом `report.txt`.
 pub fn unique_path(target_dir: &Path, source: &Path) -> Result<PathBuf, FsError> {
     let candidate = target_candidate(target_dir, source)?;
-    if !candidate.exists() {
+    if !entry_exists(&candidate) {
         return Ok(candidate);
     }
 
@@ -389,7 +491,7 @@ pub fn unique_path(target_dir: &Path, source: &Path) -> Result<PathBuf, FsError>
             None => format!("{stem} ({suffix})"),
         };
         let candidate = target_dir.join(file_name);
-        if !candidate.exists() {
+        if !entry_exists(&candidate) {
             return Ok(candidate);
         }
     }
@@ -420,7 +522,7 @@ fn destination_for(
         ConflictPolicy::Rename => unique_path(target_dir, source).map(Some),
         ConflictPolicy::Skip => Ok((!candidate.exists()).then_some(candidate)),
         ConflictPolicy::Overwrite => {
-            if candidate.exists() && same_path(source, &candidate) {
+            if entry_exists(&candidate) && same_path(source, &candidate) {
                 Ok(None)
             } else {
                 Ok(Some(candidate))
@@ -429,8 +531,13 @@ fn destination_for(
     }
 }
 
+/// Существование самой записи: битая ссылка — тоже занятое имя.
+fn entry_exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
 /// Один и тот же элемент: совпадение после канонизации, когда оба пути есть.
-fn same_path(a: &Path, b: &Path) -> bool {
+pub fn same_path(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
@@ -440,7 +547,10 @@ fn same_path(a: &Path, b: &Path) -> bool {
 /// Каталог нельзя копировать или переносить внутрь себя: это бесконечная
 /// рекурсия при копировании и потеря источника при переносе.
 fn ensure_not_into_itself(source: &Path, destination: &Path) -> Result<(), FsError> {
-    if source.is_dir() && destination.starts_with(source) {
+    let is_real_dir = std::fs::symlink_metadata(source)
+        .map(|metadata| metadata.is_dir() && !crate::platform::is_link(&metadata))
+        .unwrap_or(false);
+    if is_real_dir && destination.starts_with(source) {
         return Err(FsError::Io {
             path: destination.to_path_buf(),
             message: "cannot copy or move a directory into itself".to_string(),
@@ -459,6 +569,14 @@ fn split_name(name: &std::ffi::OsStr) -> (String, Option<String>) {
     }
 }
 
+/// Отчёт о копировании одного элемента: скопирован ли корень и сколько
+/// вложенных записей пришлось пропустить.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CopyReport {
+    root: bool,
+    skipped: usize,
+}
+
 /// Копирует элемент через временное имя рядом с назначением и подменяет
 /// назначение только после полного успеха. При ошибке старая версия остаётся
 /// нетронутой, а недописанный временный элемент удаляется.
@@ -466,9 +584,9 @@ fn copy_entry(
     boundary: &Boundary,
     source: &Path,
     destination: &Path,
-    cancel: &CancelToken,
+    context: &mut OpContext<'_>,
     outcome: &mut OpOutcome,
-) -> Result<(), FsError> {
+) -> Result<CopyReport, FsError> {
     let Some(parent) = destination.parent() else {
         return Err(FsError::Io {
             path: destination.to_path_buf(),
@@ -477,47 +595,221 @@ fn copy_entry(
     };
     let temporary = temporary_path(parent);
     let mut copied = OpOutcome::default();
-    if let Err(error) = copy_one(boundary, source, &temporary, cancel, &mut copied) {
+    let mut ancestors = Vec::new();
+    if let Err(error) = copy_one(
+        boundary,
+        source,
+        &temporary,
+        context,
+        &mut copied,
+        &mut ancestors,
+    ) {
         cleanup(&temporary);
         return Err(error);
+    }
+    // Корень не удалось скопировать (например, недоступный файл или ссылка,
+    // которую платформа не даёт создать). Временный элемент не подменяет
+    // назначение, а перенос не должен удалять источник.
+    if copied.files + copied.dirs == 0 {
+        cleanup(&temporary);
+        outcome.add(copied);
+        return Ok(CopyReport {
+            root: false,
+            skipped: copied.skipped,
+        });
     }
     if let Err(error) = replace_with(&temporary, destination) {
         cleanup(&temporary);
         return Err(error);
     }
     outcome.add(copied);
-    Ok(())
+    Ok(CopyReport {
+        root: true,
+        skipped: copied.skipped,
+    })
 }
+
+/// Предел вложенности копии: защита от патологических деревьев, если цикл
+/// всё же не удалось распознать по каноническим путям.
+const MAX_COPY_DEPTH: usize = 128;
 
 fn copy_one(
     boundary: &Boundary,
     source: &Path,
     destination: &Path,
-    cancel: &CancelToken,
+    context: &mut OpContext<'_>,
     outcome: &mut OpOutcome,
+    ancestors: &mut Vec<PathBuf>,
 ) -> Result<(), FsError> {
-    check_canceled(cancel)?;
-    // Каждый вложенный путь проходит через границу: симлинк или junction
-    // внутри копируемого каталога не должен вывести чтение за пределы песочницы.
-    let source = boundary.existing(source)?;
-    let metadata =
-        std::fs::symlink_metadata(&source).map_err(|error| FsError::io(&source, &error))?;
+    if ancestors.len() > MAX_COPY_DEPTH {
+        outcome.skipped += 1;
+        return Ok(());
+    }
+    context.check()?;
+    // Каждый вложенный путь проходит через границу, но последний компонент
+    // не разыменовывается: ссылку копируем ссылкой, а не её целью. Битая или
+    // недоступная запись не должна ронять всё дерево.
+    let source = match boundary.entry(source) {
+        Ok(source) => source,
+        Err(_) => {
+            outcome.skipped += 1;
+            return Ok(());
+        }
+    };
+    let metadata = match std::fs::symlink_metadata(&source) {
+        Ok(metadata) => metadata,
+        Err(_) => {
+            outcome.skipped += 1;
+            return Ok(());
+        }
+    };
+
+    if crate::platform::is_link(&metadata) {
+        context.begin_item(&source);
+        match copy_link(&source, destination) {
+            Ok(()) => {
+                outcome.files += 1;
+                outcome.bytes += metadata.len();
+            }
+            Err(_) => outcome.skipped += 1,
+        }
+        // Обмер считает ссылку одним элементом; засчитываем его и при
+        // пропуске, иначе полоса прогресса не дойдёт до конца.
+        context.finish_item(metadata.len());
+        return Ok(());
+    }
 
     if metadata.is_dir() {
-        std::fs::create_dir_all(destination).map_err(|error| FsError::io(destination, &error))?;
-        outcome.dirs += 1;
-        let reader = std::fs::read_dir(&source).map_err(|error| FsError::io(&source, &error))?;
-        for entry in reader {
-            let entry = entry.map_err(|error| FsError::io(&source, &error))?;
-            let child_destination = destination.join(entry.file_name());
-            copy_one(boundary, &entry.path(), &child_destination, cancel, outcome)?;
+        // Junction на собственный предок: раскрытие зациклило бы
+        // копирование. Ссылку не копируем, но и не роняем всю операцию.
+        if ancestors.iter().any(|ancestor| ancestor == &source) {
+            outcome.skipped += 1;
+            return Ok(());
         }
+        // Чтение каталога проверяем до создания назначения: недоступный
+        // подкаталог не должен оставить пустую копию и оборвать дерево.
+        let reader = match std::fs::read_dir(&source) {
+            Ok(reader) => reader,
+            Err(_) => {
+                outcome.skipped += 1;
+                return Ok(());
+            }
+        };
+        ancestors.push(source.clone());
+        if std::fs::create_dir_all(destination).is_err() {
+            ancestors.pop();
+            outcome.skipped += 1;
+            return Ok(());
+        }
+        outcome.dirs += 1;
+        for entry in reader {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    outcome.skipped += 1;
+                    continue;
+                }
+            };
+            let child_destination = destination.join(entry.file_name());
+            copy_one(
+                boundary,
+                &entry.path(),
+                &child_destination,
+                context,
+                outcome,
+                ancestors,
+            )?;
+        }
+        ancestors.pop();
         Ok(())
     } else {
-        std::fs::copy(&source, destination).map_err(|error| FsError::io(&source, &error))?;
-        outcome.files += 1;
-        outcome.bytes += metadata.len();
+        context.begin_item(&source);
+        match std::fs::copy(&source, destination) {
+            Ok(_) => {
+                outcome.files += 1;
+                outcome.bytes += metadata.len();
+            }
+            Err(_) => {
+                // Не оставляем в дереве недописанный файл.
+                cleanup(destination);
+                outcome.skipped += 1;
+            }
+        }
+        // Обмер уже учёл этот файл: даже пропуск должен двигать прогресс.
+        context.finish_item(metadata.len());
         Ok(())
+    }
+}
+
+/// Пересоздаёт ссылку в назначении, не читая её цель.
+///
+/// Именно поэтому ссылка за пределы песочницы безопасна: канонизация
+/// проверяет только путь самой записи, а цель остаётся строкой.
+fn copy_link(source: &Path, destination: &Path) -> Result<(), FsError> {
+    let target = std::fs::read_link(source).map_err(|error| FsError::io(source, &error))?;
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&target, destination)
+            .map_err(|error| FsError::io(destination, &error))
+    }
+
+    #[cfg(windows)]
+    {
+        // Битая ссылка не даёт определить тип цели: создаём файловую ссылку,
+        // она же подходит для ссылки на несуществующий файл.
+        let is_dir = std::fs::metadata(source)
+            .map(|metadata| metadata.is_dir())
+            .unwrap_or(false);
+        if is_dir {
+            std::os::windows::fs::symlink_dir(&target, destination)
+                .map_err(|error| FsError::io(destination, &error))
+        } else {
+            std::os::windows::fs::symlink_file(&target, destination)
+                .map_err(|error| FsError::io(destination, &error))
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, destination);
+        Err(FsError::Io {
+            path: source.to_path_buf(),
+            message: "copying links is not supported on this platform".to_string(),
+        })
+    }
+}
+
+/// Считает файлы и байты источника для полосы прогресса.
+///
+/// Ошибки чтения здесь не фатальны: сама операция сообщит о них точнее, а
+/// счётчик к этому моменту может быть лишь приблизительным. Ссылки и reparse
+/// points считаются одним элементом и не раскрываются, иначе junction на
+/// предка зациклил бы обмер.
+fn measure_source(path: &Path) -> (u64, u64) {
+    measure_entry(path, 0)
+}
+
+fn measure_entry(path: &Path, depth: usize) -> (u64, u64) {
+    if depth > MAX_COPY_DEPTH {
+        return (1, 0);
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if crate::platform::is_link(&metadata) => (1, metadata.len()),
+        Ok(metadata) if metadata.is_dir() => {
+            let mut items = 0;
+            let mut bytes = 0;
+            if let Ok(reader) = std::fs::read_dir(path) {
+                for entry in reader.flatten() {
+                    let (child_items, child_bytes) = measure_entry(&entry.path(), depth + 1);
+                    items += child_items;
+                    bytes += child_bytes;
+                }
+            }
+            (items, bytes)
+        }
+        Ok(metadata) => (1, metadata.len()),
+        Err(_) => (1, 0),
     }
 }
 
@@ -539,12 +831,34 @@ fn temporary_path(parent: &Path) -> PathBuf {
 
 /// Атомарно подменяет назначение готовым временным элементом.
 ///
-/// Существующее назначение сначала уводится в резервное имя, поэтому при
-/// сбое финального rename старая версия возвращается на место.
+/// На Unix файл заменяется одним `rename`, поэтому сбой питания не оставляет
+/// окно между «старое удалено» и «новое поставлено». Резервное имя нужно только
+/// для каталога (rename не заменит непустой каталог) и для Windows, где
+/// `rename` не перезаписывает read-only назначение. После успеха каталог
+/// синхронизируется, чтобы запись пережила отключение питания.
 fn replace_with(source: &Path, destination: &Path) -> Result<(), FsError> {
-    if !destination.exists() {
-        return std::fs::rename(source, destination)
-            .map_err(|error| FsError::io(destination, &error));
+    let existing = match std::fs::symlink_metadata(destination) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(FsError::io(destination, &error)),
+    };
+
+    let directory_target = existing.as_ref().is_some_and(std::fs::Metadata::is_dir);
+    #[cfg(windows)]
+    let readonly_target = existing
+        .as_ref()
+        .is_some_and(|metadata| metadata.permissions().readonly());
+
+    #[cfg(windows)]
+    let requires_backup = directory_target || readonly_target;
+    // На Unix каталог тоже требует резервного имени: rename не заменяет
+    // непустой каталог. Для файлов остаётся один rename.
+    #[cfg(not(windows))]
+    let requires_backup = directory_target;
+
+    if !requires_backup {
+        std::fs::rename(source, destination).map_err(|error| FsError::io(destination, &error))?;
+        return sync_parent(destination);
     }
 
     let Some(parent) = destination.parent() else {
@@ -558,7 +872,7 @@ fn replace_with(source: &Path, destination: &Path) -> Result<(), FsError> {
     match std::fs::rename(source, destination) {
         Ok(()) => {
             cleanup(&backup);
-            Ok(())
+            sync_parent(destination)
         }
         Err(error) => {
             let _ = std::fs::rename(&backup, destination);
@@ -567,8 +881,45 @@ fn replace_with(source: &Path, destination: &Path) -> Result<(), FsError> {
     }
 }
 
+/// Доводит запись каталога до диска. На Windows каталог нельзя открыть
+/// обычным `File::open`, поэтому шаг выполняется только на Unix.
+fn sync_parent(path: &Path) -> Result<(), FsError> {
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent() {
+            let directory =
+                std::fs::File::open(parent).map_err(|error| FsError::io(parent, &error))?;
+            directory
+                .sync_all()
+                .map_err(|error| FsError::io(parent, &error))?;
+        }
+    }
+    let _ = path;
+    Ok(())
+}
+
 fn cleanup(path: &Path) {
-    let _ = remove_one(path);
+    if remove_one(path).is_ok() {
+        return;
+    }
+    // Read-only файл на Windows не удаляется: снимаем защиту и пробуем ещё раз.
+    // На Unix `set_readonly(false)` сделал бы файл доступным всему миру, поэтому
+    // этот обход существует только для Windows.
+    #[cfg(target_os = "windows")]
+    {
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        let mut permissions = metadata.permissions();
+        if permissions.readonly() {
+            // Ветка существует только на Windows, где `readonly(false)`
+            // означает «снять атрибут R», а не «сделать world-writable».
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            let _ = std::fs::set_permissions(path, permissions);
+            let _ = remove_one(path);
+        }
+    }
 }
 
 fn record_metadata(outcome: &mut OpOutcome, metadata: &std::fs::Metadata) {
@@ -586,14 +937,6 @@ fn remove_one(path: &Path) -> Result<(), FsError> {
         std::fs::remove_dir_all(path).map_err(|error| FsError::io(path, &error))
     } else {
         std::fs::remove_file(path).map_err(|error| FsError::io(path, &error))
-    }
-}
-
-fn check_canceled(cancel: &CancelToken) -> Result<(), FsError> {
-    if cancel.is_cancelled() {
-        Err(FsError::Canceled)
-    } else {
-        Ok(())
     }
 }
 
@@ -663,5 +1006,59 @@ mod tests {
         assert!(matches!(result, Err(FsError::Canceled)));
         assert!(target.join("a.txt").exists());
         assert!(!target.join("b.txt").exists());
+    }
+
+    #[test]
+    fn move_across_devices_keeps_the_source_when_something_was_skipped() {
+        let temp = TempDir::new("cross-device-skip");
+        let boundary = temp.boundary();
+        let source = temp.path.join("tree");
+        fs::create_dir(&source).expect("source tree");
+        fs::write(source.join("keep.txt"), b"keep").expect("keep");
+        let blocked = source.join("blocked.txt");
+        fs::write(&blocked, b"blocked").expect("blocked");
+
+        // Делаем один файл недоступным для чтения. Windows держит его
+        // открытым без share-режима, Unix снимает права.
+        #[cfg(windows)]
+        let _lock = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            match fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&blocked)
+            {
+                Ok(file) => file,
+                Err(_) => return,
+            }
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).is_err()
+                || fs::File::open(&blocked).is_ok()
+            {
+                // Root или ФС без прав: сценарий невоспроизводим.
+                return;
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        return;
+
+        let destination = temp.path.join("dst").join("tree");
+        fs::create_dir(temp.path.join("dst")).expect("target");
+        let cancel = CancelToken::new();
+        let mut report = |_| {};
+        let mut context = OpContext::new(&cancel, &mut report);
+        let mut outcome = OpOutcome::default();
+        move_across_devices(&boundary, &source, &destination, &mut context, &mut outcome)
+            .expect("copy plus keep");
+
+        assert!(source.exists(), "source tree must stay in place");
+        assert!(source.join("blocked.txt").exists());
+        assert!(destination.join("keep.txt").exists());
+        assert!(!destination.join("blocked.txt").exists());
+        assert_eq!(outcome.kept_sources, 1);
+        assert!(outcome.skipped > 0);
     }
 }

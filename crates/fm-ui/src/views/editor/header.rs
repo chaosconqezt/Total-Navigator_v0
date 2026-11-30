@@ -2,18 +2,18 @@
 
 use fm_core::entry::format_size;
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Editor as EditorControl;
 use gpui_kit::component::select::Select;
-use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, Styled as _, div,
+    AnyElement, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, Styled as _, div,
 };
 
 use super::EditorWindow;
-use super::validation::JsonStatus;
+use super::validation::CheckStatus;
 use crate::theme;
 use crate::theme::TextToken as _;
 use crate::views::pane_view::error_message;
@@ -36,18 +36,27 @@ impl EditorWindow {
         let ready = self.ready;
         let encoding_auto = self.encoding_auto;
         let wrap = self.wrap;
+        let readonly = self.readonly;
         let zoom = self.zoom_label();
 
-        let json_chip = match &self.json {
-            JsonStatus::NotJson => None,
-            JsonStatus::Checking => Some((
-                rust_i18n::t!("editor.json_checking").to_string(),
+        let check_chip: Option<(Option<IconName>, String, Hsla)> = match &self.check {
+            CheckStatus::Unsupported => None,
+            CheckStatus::Checking(kind) => {
+                Some((None, format!("{}…", kind.label()), muted_foreground))
+            }
+            CheckStatus::Valid(kind) => {
+                Some((Some(IconName::Check), kind.label().to_string(), success))
+            }
+            CheckStatus::TooLarge(kind) => Some((
+                None,
+                rust_i18n::t!("editor.check_too_large", kind = kind.label()).to_string(),
                 muted_foreground,
             )),
-            JsonStatus::Valid => Some((rust_i18n::t!("editor.json_valid").to_string(), success)),
-            JsonStatus::Invalid(error) => Some((
+            CheckStatus::Invalid { kind, error } => Some((
+                None,
                 rust_i18n::t!(
-                    "editor.json_invalid",
+                    "editor.check_invalid",
+                    kind = kind.label(),
                     line = error.line,
                     column = error.column
                 )
@@ -100,11 +109,15 @@ impl EditorWindow {
         }
 
         header = header
-            .when_some(json_chip, |this, (text, color)| {
+            .when_some(check_chip, |this, (icon, text, color)| {
                 this.child(
-                    div()
+                    h_flex()
                         .flex_none()
+                        .gap_1()
                         .text_color(color)
+                        .when_some(icon, |this, icon| {
+                            this.child(Icon::new(icon).text_color(color))
+                        })
                         .child(SharedString::from(text)),
                 )
             })
@@ -128,6 +141,21 @@ impl EditorWindow {
                     .small()
                     .disabled(!ready)
                     .w(theme::line_ending_select_width()),
+            )
+            .child(
+                Button::new("editor-readonly")
+                    .small()
+                    .outline()
+                    .disabled(!ready)
+                    .w(theme::button_width())
+                    .label(if readonly {
+                        rust_i18n::t!("editor.readonly_disable").to_string()
+                    } else {
+                        rust_i18n::t!("editor.readonly_enable").to_string()
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_readonly(cx);
+                    })),
             )
             .child(
                 Button::new("editor-wrap")
@@ -163,6 +191,58 @@ impl EditorWindow {
         let border = theme.border;
         let danger = theme.danger;
         let warning = theme.warning;
+        let muted = theme.muted;
+
+        if self.disk_changed {
+            return h_flex()
+                .w_full()
+                .h(theme::bar_height())
+                .flex_none()
+                .px_2()
+                .gap_2()
+                .text_body()
+                .bg(muted)
+                .border_b_1()
+                .border_color(border)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(warning)
+                        .child(rust_i18n::t!("editor.external_changed").to_string()),
+                )
+                .child(
+                    Button::new("editor-reload")
+                        .small()
+                        .primary()
+                        .w(theme::button_width())
+                        .label(rust_i18n::t!("editor.reload").to_string())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.reload_from_disk(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("editor-ignore")
+                        .small()
+                        .outline()
+                        .w(theme::button_width())
+                        .label(rust_i18n::t!("editor.ignore").to_string())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.ignore_disk_change(cx);
+                        })),
+                )
+                .child(
+                    Button::new("editor-compare")
+                        .small()
+                        .outline()
+                        .disabled(true)
+                        .w(theme::button_width())
+                        .label(format!("✗ {}", rust_i18n::t!("editor.compare")))
+                        .tooltip(rust_i18n::t!("editor.planned").to_string()),
+                )
+                .into_any_element();
+        }
 
         if let Some(error) = self.error.as_ref() {
             v_flex()
@@ -213,7 +293,10 @@ impl EditorWindow {
                     .on_scroll(cx.listener(Self::on_scroll))
                     .when(ready, |this| {
                         this.child(theme::editor_zoom(
-                            EditorControl::new(&self.editor).small().h_full(),
+                            EditorControl::new(&self.editor)
+                                .small()
+                                .readonly(self.readonly)
+                                .h_full(),
                             mono_size,
                             self.zoom_percent(),
                         ))
@@ -244,8 +327,8 @@ impl EditorWindow {
         let line_ending = self.line_ending.label();
         let zoom = self.zoom_label();
         let size = format_size(self.size);
-        let json_message = match &self.json {
-            JsonStatus::Invalid(error) => Some((error.message.clone(), danger)),
+        let check_message = match &self.check {
+            CheckStatus::Invalid { error, .. } => Some((error.message.clone(), danger)),
             _ => None,
         };
 
@@ -266,7 +349,7 @@ impl EditorWindow {
             )))
             .child(
                 div().flex_1().min_w_0().truncate().when_some(
-                    json_message,
+                    check_message,
                     |this, (message, color)| {
                         this.text_color(color).child(SharedString::from(message))
                     },
@@ -279,7 +362,18 @@ impl EditorWindow {
                     .child(rust_i18n::t!("editor.hint").to_string()),
             )
             .child(div().child(SharedString::from(encoding)))
-            .child(div().child(SharedString::from(line_ending)))
+            .child(
+                Button::new("editor-status-eol")
+                    .small()
+                    .ghost()
+                    .disabled(!self.ready)
+                    .w(theme::button_width())
+                    .label(line_ending)
+                    .tooltip(rust_i18n::t!("editor.eol_hint").to_string())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_line_ending(window, cx);
+                    })),
+            )
             .child(div().child(zoom))
             .child(div().child(SharedString::from(size)))
             .into_any_element()

@@ -203,10 +203,15 @@ pub fn format_size(bytes: u64) -> String {
 
 /// Дата изменения в локальной зоне: `2026-11-28 14:32`.
 pub fn format_modified(modified: Option<SystemTime>) -> String {
-    let Some(modified) = modified else {
+    format_timestamp(modified)
+}
+
+/// Любая дата в локальной зоне: `2026-11-28 14:32`.
+pub fn format_timestamp(time: Option<SystemTime>) -> String {
+    let Some(time) = time else {
         return String::new();
     };
-    let local: chrono::DateTime<chrono::Local> = modified.into();
+    let local: chrono::DateTime<chrono::Local> = time.into();
     local.format("%Y-%m-%d %H:%M").to_string()
 }
 
@@ -385,6 +390,15 @@ impl Filter {
         if self.lowered.is_empty() {
             return true;
         }
+        // Обычные имена и запросы — ASCII: сравнение без аллокации в горячем
+        // пути пересборки списка. Unicode остаётся на медленном пути.
+        if name.is_ascii() && self.lowered.is_ascii() {
+            let needle = self.lowered.as_bytes();
+            return name
+                .as_bytes()
+                .windows(needle.len())
+                .any(|window| window.eq_ignore_ascii_case(needle));
+        }
         name.to_lowercase().contains(&self.lowered)
     }
 }
@@ -393,14 +407,32 @@ impl Filter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NameError {
     Empty,
+    TooLong,
     Reserved,
     InvalidCharacter,
+}
+
+/// Предел длины имени: 255 UTF-16 единиц для NTFS, 255 байт для ext4.
+const MAX_NAME_LEN: usize = 255;
+
+fn name_too_long(name: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        name.encode_utf16().count() > MAX_NAME_LEN
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        name.len() > MAX_NAME_LEN
+    }
 }
 
 /// Проверяет имя, которое вводит пользователь.
 ///
 /// Запрещены разделители путей и символы, недопустимые в именах Windows:
 /// это общее правило для всех платформ, чтобы песочница вела себя одинаково.
+/// Функция проверяет **сырой** ввод: имя с пробелом или точкой на конце
+/// отклоняется, а не обрезается. Если вызывающий код хочет простить такие
+/// хвосты, он обрезает строку сам — до вызова и до создания файла.
 pub fn validate_name(name: &str) -> Result<(), NameError> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -408,6 +440,9 @@ pub fn validate_name(name: &str) -> Result<(), NameError> {
     }
     if trimmed == "." || trimmed == ".." {
         return Err(NameError::Reserved);
+    }
+    if name_too_long(name) {
+        return Err(NameError::TooLong);
     }
     if name.ends_with('.') || name.ends_with(char::is_whitespace) {
         return Err(NameError::InvalidCharacter);
@@ -439,8 +474,10 @@ fn is_reserved_windows_name(name: &str) -> bool {
 
 /// Естественное сравнение: «file2» < «file10», регистр не важен.
 ///
-/// Регистр сравнивается посимвольно через Unicode-lowercase, поэтому кириллица
-/// и другие алфавиты сортируются независимо от регистра.
+/// Регистр складывается в один символ на символ (`char::to_lowercase().next()`),
+/// а при полном совпадении складывания порядок задаёт исходная строка. Такое
+/// сравнение — полный порядок и для `İ`/`ẞ`, поэтому `sort_by` не увидит
+/// противоречивого компаратора.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let mut left = a.chars().peekable();
     let mut right = b.chars().peekable();
@@ -461,7 +498,7 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
                 } else {
                     left.next();
                     right.next();
-                    let ordering = a_char.to_lowercase().cmp(b_char.to_lowercase());
+                    let ordering = folded(a_char).cmp(&folded(b_char));
                     if ordering != Ordering::Equal {
                         return ordering;
                     }
@@ -469,6 +506,11 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
             }
         }
     }
+}
+
+/// Первый символ lowercase-разложения: один символ на входной символ.
+fn folded(ch: char) -> char {
+    ch.to_lowercase().next().unwrap_or(ch)
 }
 
 fn take_digits(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Vec<u8> {
@@ -562,6 +604,29 @@ mod tests {
             entries.sort_by(|a, b| spec.compare(a, b));
             assert!(entries[0].is_parent());
         }
+    }
+
+    #[test]
+    fn validate_name_rejects_names_longer_than_the_filesystem_allows() {
+        let too_long = "a".repeat(256);
+        assert_eq!(validate_name(&too_long), Err(NameError::TooLong));
+        let longest = "a".repeat(255);
+        assert_eq!(validate_name(&longest), Ok(()));
+    }
+
+    #[test]
+    fn natural_order_is_a_total_order_for_case_folding_characters() {
+        let mut names = vec!["İstanbul", "istanbul", "K", "k", "\u{212A}", "ß", "ẞ", "ss"];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        let mut again = names.clone();
+        again.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(names, again);
+
+        let mut reversed = names.clone();
+        reversed.sort_by(|a, b| natural_cmp(b, a));
+        let mut expected = names.clone();
+        expected.reverse();
+        assert_eq!(reversed, expected);
     }
 
     #[test]

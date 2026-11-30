@@ -1644,6 +1644,7 @@ dependencies = [
  "notify",
  "sysinfo",
  "trash",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1654,6 +1655,7 @@ dependencies = [
  "fm-fs",
  "gpui-kit",
  "gpui-kit-theme",
+ "jiff",
  "rust-i18n",
  "sys-locale",
 ]
@@ -2492,7 +2494,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-kit-theme"
-version = "0.3.0"
+version = "0.6.0"
 dependencies = [
  "gpui-kit",
  "serde",

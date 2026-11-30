@@ -1,6 +1,6 @@
 //! Точка входа: аргументы, конфиг, локаль, тема и запуск GPUI Application.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use fm_core::config::Config;
 use fm_ui::{StartOptions, TotalNavigator};
@@ -77,8 +77,25 @@ fn default_config_path() -> Option<PathBuf> {
         .map(|home| PathBuf::from(home).join(".config/total-navigator/config.toml"))
 }
 
+/// Портативный режим: `config.toml` рядом с исполняемым файлом.
+fn portable_config_path() -> Option<PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    portable_config_in(&dir)
+}
+
+/// `Some`, если в каталоге лежит файл `config.toml`.
+fn portable_config_in(dir: &Path) -> Option<PathBuf> {
+    let path = dir.join("config.toml");
+    path.is_file().then_some(path)
+}
+
 fn load_config(cli: &CliArgs) -> Config {
-    let path = cli.config.clone().or_else(default_config_path);
+    // Явный `--config` важнее портативного режима, портативный — важнее `%APPDATA%`.
+    let path = cli
+        .config
+        .clone()
+        .or_else(portable_config_path)
+        .or_else(default_config_path);
     let Some(path) = path else {
         return Config::default();
     };
@@ -130,16 +147,30 @@ fn main() {
             gpui_kit::init(cx);
 
             let options = options.clone();
-            let result = gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
-                window.set_window_title("Total Navigator");
-                if let Err(error) = fm_ui::theme::install(window, cx) {
-                    eprintln!("failed to install the theme: {error}");
-                }
-                cx.new(|cx| TotalNavigator::new(window, cx, options.clone()))
-            });
+            let result = gpui_kit::open_window(
+                WindowOptions {
+                    focus: true,
+                    show: true,
+                    ..WindowOptions::default()
+                },
+                cx,
+                move |window, cx| {
+                    window.set_window_title("Total Navigator");
+                    if let Err(error) = fm_ui::theme::install(window, cx) {
+                        eprintln!("failed to install the theme: {error}");
+                    }
+                    cx.new(|cx| TotalNavigator::new(window, cx, options.clone()))
+                },
+            );
 
-            if let Err(err) = result {
-                eprintln!("failed to open Total Navigator window: {err}");
+            match result {
+                // Окно должно оказаться на переднем плане сразу после старта,
+                // а не только получить фокус ввода: на Windows создание окна
+                // из консоли часто оставляет его позади терминала.
+                Ok((window, _)) => {
+                    let _ = window.update(cx, |_, window, _| window.activate_window());
+                }
+                Err(err) => eprintln!("failed to open Total Navigator window: {err}"),
             }
         });
 }
@@ -171,5 +202,23 @@ mod tests {
         assert_eq!(parse_bool("on"), Some(true));
         assert_eq!(parse_bool("OFF"), Some(false));
         assert_eq!(parse_bool("maybe"), None);
+    }
+
+    #[test]
+    fn portable_config_is_a_file_next_to_the_executable() {
+        let dir = std::env::temp_dir().join(format!("tn-portable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(portable_config_in(&dir), None);
+
+        std::fs::create_dir(dir.join("config.toml")).unwrap();
+        assert_eq!(portable_config_in(&dir), None, "directory is not a config");
+
+        std::fs::remove_dir(dir.join("config.toml")).unwrap();
+        std::fs::write(dir.join("config.toml"), "[ui]\n").unwrap();
+        assert_eq!(portable_config_in(&dir), Some(dir.join("config.toml")));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

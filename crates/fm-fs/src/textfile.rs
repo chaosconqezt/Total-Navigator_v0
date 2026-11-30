@@ -161,6 +161,8 @@ pub struct TextFile {
     /// Исходные байты целиком: повторное декодирование при смене кодировки.
     pub bytes: Vec<u8>,
     pub stamp: FileStamp,
+    /// Хэш прочитанных байтов: ловит правку того же размера в пределах тика mtime.
+    pub hash: u64,
     pub size: u64,
     pub truncated: bool,
 }
@@ -169,6 +171,8 @@ pub struct TextFile {
 #[derive(Debug)]
 pub struct WrittenText {
     pub stamp: FileStamp,
+    /// Хэш записанных байтов.
+    pub hash: u64,
     pub bytes: Vec<u8>,
 }
 
@@ -201,6 +205,7 @@ pub fn read_text_file(
         text: normalize_newlines(&decoded),
         encoding,
         line_ending: LineEnding::detect(&decoded),
+        hash: hash_bytes(&bytes),
         bytes,
         stamp: stamp_of(&metadata),
         size: metadata.len(),
@@ -227,8 +232,26 @@ pub fn write_text_file(
     let metadata = std::fs::metadata(&path).map_err(|error| FsError::io(&path, &error))?;
     Ok(WrittenText {
         stamp: stamp_of(&metadata),
+        hash: hash_bytes(&bytes),
         bytes,
     })
+}
+
+/// Хэш текущего содержимого файла для сверки перед перезаписью.
+///
+/// `FileStamp` состоит из длины и mtime, а на FAT32 и части сетевых ФС
+/// гранулярность mtime — секунды. Правка того же размера внутри такого тика
+/// даёт равный stamp, поэтому перед записью дополнительно сверяется хэш.
+/// Читать файл целиком имеет смысл только после совпадения метаданных:
+/// при другой длине конфликт уже виден без чтения.
+pub fn file_content_hash(boundary: &Boundary, path: impl AsRef<Path>) -> Result<u64, FsError> {
+    let path = boundary.existing(path)?;
+    let metadata = std::fs::metadata(&path).map_err(|error| FsError::io(&path, &error))?;
+    if metadata.is_dir() {
+        return Err(FsError::NotADirectory(path));
+    }
+    let bytes = std::fs::read(&path).map_err(|error| FsError::io(&path, &error))?;
+    Ok(hash_bytes(&bytes))
 }
 
 /// Метаданные файла для проверки перед перезаписью.
@@ -363,9 +386,22 @@ fn normalize_newlines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-fn stamp_of(metadata: &std::fs::Metadata) -> FileStamp {
+pub(crate) fn stamp_of(metadata: &std::fs::Metadata) -> FileStamp {
     FileStamp {
         len: metadata.len(),
         modified: metadata.modified().ok(),
     }
+}
+
+/// FNV-1a: быстрый хэш содержимого для обнаружения правки того же размера.
+/// Криптостойкость здесь не нужна; важно лишь увидеть разные байты.
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
 }

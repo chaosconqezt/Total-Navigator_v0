@@ -1,5 +1,6 @@
 //! Настройки и кейбиндинги (serde + toml).
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -129,8 +130,34 @@ impl Config {
     }
 
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
+        let path = path.as_ref();
         let text = toml::to_string_pretty(self)?;
-        std::fs::write(path, text)?;
+        let parent = path.parent().unwrap_or_else(|| Path::new(""));
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "config.toml".to_string());
+        // Пишем рядом и подменяем: падение посреди записи не должно оставить
+        // пользователя без привязок и настроек.
+        let temporary = parent.join(format!(".{name}.{}.tmp", std::process::id()));
+        let written = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&temporary)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        })();
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error.into());
+        }
+        if let Err(error) = std::fs::rename(&temporary, path) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error.into());
+        }
         Ok(())
     }
 
@@ -143,7 +170,8 @@ impl Config {
     }
 }
 
-/// Привязки по умолчанию: раскладка в духе Total Commander и встроенных команд.
+/// Привязки по умолчанию: раскладка в духе Total Commander и встроенных
+/// команд. Зеркалит реестр `docs/INDEX.md`; конфиг хранит отличия от него.
 pub fn default_bindings() -> Vec<KeyBindingSpec> {
     let mut bindings = Vec::new();
     let mut bind = |command: Command, keys: &[&str]| {
@@ -157,6 +185,8 @@ pub fn default_bindings() -> Vec<KeyBindingSpec> {
     bind(Command::CursorDown, &["down"]);
     bind(Command::CursorFirst, &["home"]);
     bind(Command::CursorLast, &["end"]);
+    bind(Command::CursorLeft, &["left"]);
+    bind(Command::CursorRight, &["right"]);
     bind(Command::PageUp, &["pageup"]);
     bind(Command::PageDown, &["pagedown"]);
     bind(Command::ExtendUp, &["shift-up"]);
@@ -164,8 +194,8 @@ pub fn default_bindings() -> Vec<KeyBindingSpec> {
     bind(Command::ExtendPageUp, &["shift-pageup"]);
     bind(Command::ExtendPageDown, &["shift-pagedown"]);
 
-    bind(Command::Activate, &["enter"]);
-    bind(Command::Leave, &["backspace"]);
+    bind(Command::Activate, &["enter", "ctrl-pagedown"]);
+    bind(Command::Leave, &["backspace", "ctrl-pageup"]);
     bind(Command::Refresh, &["ctrl-r"]);
     bind(Command::Back, &["alt-left"]);
     bind(Command::Forward, &["alt-right"]);
@@ -174,19 +204,24 @@ pub fn default_bindings() -> Vec<KeyBindingSpec> {
     bind(Command::DriveRight, &["alt-f2"]);
 
     bind(Command::ToggleMark, &["insert"]);
-    bind(Command::MarkAll, &["ctrl-a"]);
-    bind(Command::ClearMarks, &["ctrl-shift-a"]);
-    bind(Command::InvertMarks, &["ctrl-i"]);
+    bind(Command::MarkAll, &["ctrl-a", "ctrl-+"]);
+    bind(Command::ClearMarks, &["ctrl-shift-a", "ctrl--"]);
+    bind(Command::InvertMarks, &["ctrl-i", "*"]);
+    bind(Command::SelectSameExtension, &["alt-+"]);
 
     bind(Command::NewTab, &["ctrl-t"]);
     bind(Command::CloseTab, &["ctrl-w"]);
-    bind(Command::NextTab, &["ctrl-pagedown"]);
-    bind(Command::PreviousTab, &["ctrl-pageup"]);
+    bind(Command::NextTab, &["ctrl-tab"]);
+    bind(Command::PreviousTab, &["ctrl-shift-tab"]);
+    bind(Command::BranchView, &["alt-b"]);
+    bind(Command::Thumbnails, &["ctrl-shift-f1"]);
 
-    bind(Command::SortByName, &["ctrl-1"]);
-    bind(Command::SortBySize, &["ctrl-2"]);
-    bind(Command::SortByModified, &["ctrl-3"]);
-    bind(Command::SortByKind, &["ctrl-4"]);
+    bind(Command::SortByName, &["ctrl-1", "ctrl-f3"]);
+    // Числовые алиасы повторяют Total Commander и реестр `docs/INDEX.md`:
+    // `Ctrl+2` — тип, `Ctrl+4` — размер.
+    bind(Command::SortByKind, &["ctrl-2", "ctrl-f4"]);
+    bind(Command::SortByModified, &["ctrl-3", "ctrl-f5"]);
+    bind(Command::SortBySize, &["ctrl-4", "ctrl-f6"]);
 
     bind(Command::FocusFilter, &["ctrl-f"]);
     bind(Command::ToggleHidden, &["ctrl-h"]);
@@ -194,15 +229,43 @@ pub fn default_bindings() -> Vec<KeyBindingSpec> {
     bind(Command::Copy, &["f5"]);
     bind(Command::Move, &["f6"]);
     bind(Command::Delete, &["f8"]);
-    bind(Command::Rename, &["f2"]);
+    bind(Command::Rename, &["f2", "shift-f6"]);
+    bind(Command::MassRename, &["ctrl-m"]);
     bind(Command::CreateDir, &["f7"]);
     bind(Command::CreateFile, &["shift-f4"]);
     bind(Command::View, &["f3"]);
     bind(Command::Edit, &["f4"]);
+    bind(Command::Properties, &["alt-enter"]);
+    bind(Command::QuickView, &["ctrl-q"]);
+    bind(Command::CalculateSize, &["space"]);
+    bind(Command::CalculateAllSizes, &["alt-shift-enter"]);
+    bind(Command::CommandPalette, &["ctrl-k"]);
 
     bind(Command::ShowShowcase, &["f12"]);
     bind(Command::CloseShowcase, &["escape"]);
-    bind(Command::Quit, &["ctrl-q"]);
+    bind(Command::Quit, &["ctrl-shift-q", "alt-f4"]);
 
     bindings
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    #[test]
+    fn default_bindings_do_not_share_a_key() {
+        let mut owners: HashMap<String, String> = HashMap::new();
+        for binding in default_bindings() {
+            for key in binding.keys {
+                if let Some(previous) = owners.insert(key.clone(), binding.command.clone()) {
+                    panic!(
+                        "клавиша {key} назначена и {previous}, и {}",
+                        binding.command
+                    );
+                }
+            }
+        }
+    }
 }

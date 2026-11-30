@@ -50,6 +50,32 @@ impl Boundary {
         }
     }
 
+    /// Путь самой записи: последний компонент не разыменовывается.
+    ///
+    /// Нужен удалению, переименованию и свойствам: там важна ссылка, а не её
+    /// цель, и битая ссылка — тоже существующая запись.
+    pub fn entry(&self, path: impl AsRef<Path>) -> Result<PathBuf, FsError> {
+        match self {
+            Self::Sandbox(sandbox) => sandbox.entry(path),
+            Self::Unrestricted => {
+                let path = crate::sandbox::canonicalize_parent(path.as_ref())?;
+                if std::fs::symlink_metadata(&path).is_ok() {
+                    Ok(path)
+                } else {
+                    Err(FsError::NotFound(path))
+                }
+            }
+        }
+    }
+
+    /// Путь новой записи: имя не канонизируется, чтобы сохранить регистр.
+    pub fn target(&self, path: impl AsRef<Path>) -> Result<PathBuf, FsError> {
+        match self {
+            Self::Sandbox(sandbox) => sandbox.target(path),
+            Self::Unrestricted => crate::sandbox::canonicalize_parent(path.as_ref()),
+        }
+    }
+
     /// Корень песочницы, если она включена.
     pub fn root(&self) -> Option<&Path> {
         match self {

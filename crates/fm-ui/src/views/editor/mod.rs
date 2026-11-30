@@ -1,4 +1,4 @@
-//! Окно редактора (F4): кодировка, концы строк, зум, HEX-цвета и JSON.
+//! Окно редактора (F4): кодировка, концы строк, зум, HEX-цвета и проверки.
 //!
 //! Редактор живёт в собственном окне. Сам текст по-прежнему в `Editor` из
 //! gpui-kit: номера строк, поиск и замена, мультикурсор и прокрутка уже его.
@@ -12,9 +12,13 @@ mod validation;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use fm_fs::{Boundary, FileStamp, FsError, LineEnding, TextEncoding, WrittenText};
-use gpui_kit::component::input::{EditorState, GutterDecorationCollection, InputEvent, TabSize};
+use gpui_kit::component::input::{
+    EditorState, GutterDecorationCollection, InputEvent, Position, RangeDecoration,
+    RangeDecorationCollection, RangeDecorationStyle, TabSize,
+};
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::{ActiveTheme as _, IndexPath, v_flex};
 use gpui_kit::{
@@ -30,6 +34,11 @@ use crate::theme::TextToken as _;
 /// Контекст клавиатуры окна редактора.
 pub(crate) const EDITOR_CONTEXT: &str = "TotalNavigatorEditor";
 
+/// Один уровень мягкого отступа: ширина табуляции в пробелах.
+const INDENT_UNIT: &str = "    ";
+/// Ширина табуляции в символах для `Tab`/`Shift+Tab`.
+const TAB_SIZE: usize = INDENT_UNIT.len();
+
 actions!(
     total_navigator_editor,
     [
@@ -39,6 +48,11 @@ actions!(
         ZoomIn,
         ZoomOut,
         ZoomReset,
+        ReloadEditor,
+        ToggleReadOnly,
+        IndentBlock,
+        OutdentBlock,
+        JumpToBracket,
     ]
 );
 
@@ -54,6 +68,12 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("ctrl-+", ZoomIn, Some(EDITOR_CONTEXT)),
         KeyBinding::new("ctrl--", ZoomOut, Some(EDITOR_CONTEXT)),
         KeyBinding::new("ctrl-0", ZoomReset, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("f5", ReloadEditor, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("tab", IndentBlock, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("ctrl-]", IndentBlock, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("shift-tab", OutdentBlock, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("ctrl-[", OutdentBlock, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("ctrl-m", JumpToBracket, Some(EDITOR_CONTEXT)),
     ]);
 }
 
@@ -155,13 +175,28 @@ pub(crate) struct EditorWindow {
     /// буфер чистый: после первой правки и после сохранения освобождается.
     bytes: Vec<u8>,
     stamp: Option<FileStamp>,
+    /// Хэш байтов, с которыми синхронизирован буфер.
+    content_hash: u64,
     size: u64,
     colors: Vec<fm_core::color::HexColor>,
     swatches: Vec<colors::ColorSwatch>,
     gutter: GutterDecorationCollection,
+    bracket_ranges: RangeDecorationCollection,
+    /// Последний опрос скобки: позиция курсора; `None` — выделение не пустое.
+    /// Внешний `Option` отличает «ещё не опрашивали» от «опрашивали без скобки».
+    bracket_probe: Option<Option<usize>>,
     scan_generation: u64,
-    json: validation::JsonStatus,
-    json_generation: u64,
+    check: validation::CheckStatus,
+    check_generation: u64,
+    /// На диске другая версия, чем та, с которой загружен буфер.
+    disk_changed: bool,
+    external_stamp: Option<FileStamp>,
+    /// Снимок, который пользователь сознательно проигнорировал.
+    ignored_stamp: Option<FileStamp>,
+    disk_watch_started: bool,
+    readonly: bool,
+    /// После успешного сохранения окно нужно закрыть.
+    close_after_save: bool,
     /// Накопитель точного скролла: одно деление колеса — один шаг зума.
     scroll_accum: f32,
     encoding_select: Entity<SelectState<Vec<SharedString>>>,
@@ -193,13 +228,17 @@ impl EditorWindow {
             EditorState::new(window, cx)
                 .line_number(true)
                 .folding(false)
+                .smart_indent(true)
                 .tab_size(TabSize {
-                    tab_size: 4,
+                    tab_size: TAB_SIZE,
                     hard_tabs: false,
                 })
         });
         let gutter = editor_state.update(cx, |state, cx| {
             state.create_gutter_decorations_collection(Vec::new(), cx)
+        });
+        let bracket_ranges = editor_state.update(cx, |state, cx| {
+            state.create_range_decorations_collection(Vec::new(), cx)
         });
         let input_subscription = cx.subscribe_in(
             &editor_state,
@@ -209,8 +248,10 @@ impl EditorWindow {
                     this.drop_bytes();
                     this.set_dirty(true, window);
                     this.notice = None;
+                    this.bracket_probe = None;
                     this.schedule_editor_color_scan(window, cx);
-                    this.schedule_json_check(window, cx);
+                    this.schedule_check(window, cx);
+                    this.refresh_bracket_match(cx);
                     cx.notify();
                 }
             },
@@ -305,13 +346,22 @@ impl EditorWindow {
                 .unwrap_or(0),
             bytes: Vec::new(),
             stamp: None,
+            content_hash: 0,
             size: 0,
             colors: Vec::new(),
             swatches: Vec::new(),
             gutter,
+            bracket_ranges,
+            bracket_probe: None,
             scan_generation: 0,
-            json: validation::JsonStatus::NotJson,
-            json_generation: 0,
+            check: validation::CheckStatus::Unsupported,
+            check_generation: 0,
+            disk_changed: false,
+            external_stamp: None,
+            ignored_stamp: None,
+            disk_watch_started: false,
+            readonly: false,
+            close_after_save: false,
             scroll_accum: 0.0,
             encoding_select,
             eol_select,
@@ -327,6 +377,8 @@ impl EditorWindow {
         });
 
         this.load(window, cx);
+        this.start_bracket_watch(window, cx);
+        this.start_disk_watch(window, cx);
         this.focus(window, cx);
         this
     }
@@ -372,6 +424,13 @@ impl EditorWindow {
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let boundary = self.boundary.clone();
         let path = self.path.clone();
+        self.loading = true;
+        self.ready = false;
+        self.error = None;
+        self.notice = None;
+        self.disk_changed = false;
+        self.external_stamp = None;
+        cx.notify();
         let task = cx.background_spawn(async move {
             fm_fs::read_text_file(&boundary, &path, fm_fs::EDIT_LIMIT)
         });
@@ -390,9 +449,14 @@ impl EditorWindow {
                         this.line_ending = file.line_ending;
                         this.bytes = file.bytes;
                         this.stamp = Some(file.stamp);
+                        this.content_hash = file.hash;
                         this.size = file.size;
                         this.error = None;
                         this.notice = None;
+                        this.disk_changed = false;
+                        this.external_stamp = None;
+                        this.ignored_stamp = None;
+                        this.bracket_probe = None;
                         this.ready = true;
                         this.set_dirty(false, window);
 
@@ -428,7 +492,8 @@ impl EditorWindow {
                 }
                 if loaded {
                     this.refresh_editor_colors_now(window, cx);
-                    this.start_json_check(window, cx);
+                    this.start_check(window, cx);
+                    this.refresh_bracket_match(cx);
                     this.focus(window, cx);
                 }
                 cx.notify();
@@ -442,8 +507,32 @@ impl EditorWindow {
         self.save_editor_inner(false, window, cx);
     }
 
+    /// Сохранение с последующим закрытием окна: диалог закрытия не должен
+    /// терять правки, если пользователь выбрал «Сохранить».
+    fn save_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.readonly {
+            // Ранний выход `save_editor_inner` уже покажет notice; флаг
+            // закрытия не выставляем, иначе окно закроется при следующем
+            // успешном сохранении.
+            self.save_editor_inner(false, window, cx);
+            return;
+        }
+        if self.saving || self.loading || !self.ready {
+            self.notice = Some(rust_i18n::t!("editor.save_not_ready").to_string());
+            cx.notify();
+            return;
+        }
+        self.close_after_save = true;
+        self.save_editor_inner(false, window, cx);
+    }
+
     fn save_editor_inner(&mut self, force: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.saving || self.loading || !self.ready {
+            return;
+        }
+        if self.readonly {
+            self.notice = Some(rust_i18n::t!("editor.readonly_notice").to_string());
+            cx.notify();
             return;
         }
         let path = self.path.clone();
@@ -451,6 +540,7 @@ impl EditorWindow {
         let encoding = self.encoding;
         let line_ending = self.line_ending;
         let stamp = self.stamp;
+        let content_hash = self.content_hash;
         let boundary = self.boundary.clone();
 
         self.saving = true;
@@ -459,13 +549,18 @@ impl EditorWindow {
         cx.notify();
 
         let task = cx.background_spawn(async move {
-            match fm_fs::file_stamp(&boundary, &path) {
-                Ok(current) if force || stamp.is_none() || stamp == Some(current) => {
-                    fm_fs::write_text_file(&boundary, &path, &text, encoding, line_ending)
-                        .map(EditorSave::Saved)
-                }
-                Ok(_) => Ok(EditorSave::Conflict),
-                Err(error) => Err(error),
+            // Метка `None` не разрешает запись: без снимка не с чем сверять.
+            // При `force` проверку пропускаем полностью.
+            let unchanged = !force && {
+                let current = fm_fs::file_stamp(&boundary, &path)?;
+                stamp == Some(current)
+                    && fm_fs::file_content_hash(&boundary, &path)? == content_hash
+            };
+            if unchanged || force {
+                fm_fs::write_text_file(&boundary, &path, &text, encoding, line_ending)
+                    .map(EditorSave::Saved)
+            } else {
+                Ok(EditorSave::Conflict)
             }
         });
 
@@ -478,13 +573,24 @@ impl EditorWindow {
                     Ok(EditorSave::Saved(written)) => {
                         this.set_dirty(false, window);
                         this.stamp = Some(written.stamp);
+                        this.content_hash = written.hash;
                         this.size = written.stamp.len;
+                        this.disk_changed = false;
+                        this.external_stamp = None;
+                        this.ignored_stamp = None;
                         // На диске уже актуальные байты; кэш для смены
                         // кодировки перечитаем при следующей необходимости.
                         this.drop_bytes();
+                        if std::mem::take(&mut this.close_after_save) {
+                            window.remove_window();
+                            return;
+                        }
                     }
                     Ok(EditorSave::Conflict) => conflict = true,
-                    Err(error) => this.error = Some(error),
+                    Err(error) => {
+                        this.close_after_save = false;
+                        this.error = Some(error);
+                    }
                 }
                 cx.notify();
                 if conflict {
@@ -523,8 +629,12 @@ impl EditorWindow {
         self.encoding_auto = false;
         self.error = None;
         self.notice = None;
+        // `set_value` не шлёт `InputEvent::Change`, поэтому кэш скобки и
+        // фоновая проверка запускаются вручную.
+        self.bracket_probe = None;
         self.refresh_editor_colors_now(window, cx);
-        self.start_json_check(window, cx);
+        self.refresh_bracket_match(cx);
+        self.start_check(window, cx);
         cx.notify();
     }
 
@@ -552,7 +662,6 @@ impl EditorWindow {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
                 this.loading = false;
-                this.ready = true;
                 match result {
                     Ok(file) if !file.truncated => {
                         let text = fm_fs::decode_file_bytes(&file.bytes, target);
@@ -562,10 +671,16 @@ impl EditorWindow {
                         this.encoding_auto = false;
                         this.line_ending = file.line_ending;
                         this.stamp = Some(file.stamp);
+                        this.content_hash = file.hash;
                         this.size = file.size;
                         this.drop_bytes();
                         this.error = None;
                         this.notice = None;
+                        this.disk_changed = false;
+                        this.external_stamp = None;
+                        this.ignored_stamp = None;
+                        this.bracket_probe = None;
+                        this.ready = true;
                         this.set_dirty(false, window);
 
                         let encoding_index = TextEncoding::ALL
@@ -589,7 +704,8 @@ impl EditorWindow {
                             );
                         });
                         this.refresh_editor_colors_now(window, cx);
-                        this.start_json_check(window, cx);
+                        this.start_check(window, cx);
+                        this.refresh_bracket_match(cx);
                         this.focus(window, cx);
                     }
                     Ok(_) => {
@@ -611,11 +727,31 @@ impl EditorWindow {
         let Some(ending) = LineEnding::from_label(label) else {
             return;
         };
+        if self.readonly {
+            self.notice = Some(rust_i18n::t!("editor.readonly_notice").to_string());
+            cx.notify();
+            return;
+        }
         if self.line_ending == ending {
             return;
         }
         self.line_ending = ending;
         self.set_dirty(true, window);
+        cx.notify();
+    }
+
+    /// Переключает конец строки по клику в статусной строке.
+    fn toggle_line_ending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = match self.line_ending {
+            LineEnding::Lf => LineEnding::Crlf,
+            LineEnding::Crlf => LineEnding::Lf,
+        };
+        self.set_editor_line_ending(next.label(), window, cx);
+    }
+
+    fn toggle_readonly(&mut self, cx: &mut Context<Self>) {
+        self.readonly = !self.readonly;
+        self.notice = None;
         cx.notify();
     }
 
@@ -665,6 +801,241 @@ impl EditorWindow {
         }
     }
 
+    fn on_reload_editor(&mut self, _: &ReloadEditor, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload_from_disk(window, cx);
+    }
+
+    fn on_toggle_readonly(&mut self, _: &ToggleReadOnly, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_readonly(cx);
+    }
+
+    fn on_indent_block(&mut self, _: &IndentBlock, window: &mut Window, cx: &mut Context<Self>) {
+        self.indent_selection(false, window, cx);
+    }
+
+    fn on_outdent_block(&mut self, _: &OutdentBlock, window: &mut Window, cx: &mut Context<Self>) {
+        self.indent_selection(true, window, cx);
+    }
+
+    fn on_jump_to_bracket(
+        &mut self,
+        _: &JumpToBracket,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.jump_to_bracket(window, cx);
+    }
+
+    // --- Внешние изменения и правка блоками -----------------------------
+
+    /// F5 и кнопка в баннере: перечитать файл с диска.
+    fn reload_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        if self.dirty {
+            self.confirm_reload(window, cx);
+        } else {
+            self.load(window, cx);
+        }
+    }
+
+    fn ignore_disk_change(&mut self, cx: &mut Context<Self>) {
+        self.ignored_stamp = self.external_stamp.take();
+        self.disk_changed = false;
+        cx.notify();
+    }
+
+    /// `Tab`/`Shift+Tab`: сдвиг блока строк или мягкий отступ по курсору.
+    fn indent_selection(&mut self, outdent: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ready {
+            return;
+        }
+        if self.readonly {
+            self.notice = Some(rust_i18n::t!("editor.readonly_notice").to_string());
+            cx.notify();
+            return;
+        }
+
+        let (text, selection) = {
+            let state = self.editor.read(cx);
+            (state.value(), state.selected_range())
+        };
+
+        let edit = if outdent {
+            fm_core::indent::outdent_lines(&text, selection.clone(), TAB_SIZE)
+        } else if selection.is_empty() {
+            let before = &text[..selection.start];
+            let column = before.rsplit('\n').next().unwrap_or_default().chars().fold(
+                0,
+                |column, character| {
+                    if character == '\t' {
+                        (column / TAB_SIZE + 1) * TAB_SIZE
+                    } else {
+                        column + 1
+                    }
+                },
+            );
+            let count = TAB_SIZE - column % TAB_SIZE;
+            Some(fm_core::indent::BlockEdit {
+                range: selection.clone(),
+                text: " ".repeat(count),
+                selection: selection.start + count..selection.start + count,
+            })
+        } else {
+            fm_core::indent::indent_lines(&text, selection.clone(), INDENT_UNIT)
+        };
+
+        let Some(edit) = edit else {
+            return;
+        };
+        self.editor.update(cx, |state, cx| {
+            state.set_selected_range(edit.range.clone(), cx);
+            state.replace(edit.text, window, cx);
+            state.set_selected_range(edit.selection, cx);
+        });
+    }
+
+    fn jump_to_bracket(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (text, range) = {
+            let state = self.editor.read(cx);
+            (state.value(), state.selected_range())
+        };
+        if range.start != range.end {
+            return;
+        }
+        let Some(pair) = fm_core::brackets::find_match(&text, range.end) else {
+            return;
+        };
+        let target = if range.end <= pair.open.end {
+            pair.close.start
+        } else {
+            pair.open.start
+        };
+        let before = &text[..target];
+        let line = before.matches('\n').count() as u32;
+        let character = before
+            .rsplit('\n')
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .count() as u32;
+        self.editor.update(cx, |state, cx| {
+            state.set_cursor_position(Position::new(line, character), window, cx);
+        });
+    }
+
+    /// Подсветка пары скобок под курсором; дешёвый опрос вместо парсера.
+    ///
+    /// Текст копируется только когда курсор действительно переехал: правки
+    /// приходят через `InputEvent::Change` и сбрасывают `bracket_probe`.
+    fn refresh_bracket_match(&mut self, cx: &mut Context<Self>) {
+        let caret = {
+            let state = self.editor.read(cx);
+            let range = state.selected_range();
+            (range.start == range.end).then_some(range.end)
+        };
+        if self.bracket_probe == Some(caret) {
+            return;
+        }
+        self.bracket_probe = Some(caret);
+
+        let color = cx.theme().primary.opacity(0.25);
+        let pair = caret.and_then(|caret| {
+            let text = self.editor.read(cx).value();
+            fm_core::brackets::find_match(&text, caret)
+        });
+        let decorations = pair
+            .map(|pair| {
+                vec![
+                    RangeDecoration::new(pair.open)
+                        .with_style(RangeDecorationStyle::Fill)
+                        .with_color(color),
+                    RangeDecoration::new(pair.close)
+                        .with_style(RangeDecorationStyle::Fill)
+                        .with_color(color),
+                ]
+            })
+            .unwrap_or_default();
+        self.bracket_ranges.set(decorations, cx);
+    }
+
+    fn start_bracket_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                if this
+                    .update_in(cx, |this, _window, cx| this.refresh_bracket_match(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Следит за метаданными файла и показывает баннер внешних изменений.
+    fn start_disk_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.disk_watch_started {
+            return;
+        }
+        self.disk_watch_started = true;
+
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(700))
+                    .await;
+                let probe = this.update_in(cx, |this, _window, _cx| {
+                    if !this.ready || this.loading || this.saving {
+                        return None;
+                    }
+                    Some((this.path.clone(), this.boundary.clone()))
+                });
+                let Ok(probe) = probe else {
+                    break;
+                };
+                let Some((path, boundary)) = probe else {
+                    continue;
+                };
+                let Ok(current) = cx
+                    .background_spawn(async move { fm_fs::file_stamp(&boundary, &path) })
+                    .await
+                else {
+                    continue;
+                };
+                if this
+                    .update_in(cx, |this, _window, cx| {
+                        if this.saving || !this.ready {
+                            return;
+                        }
+                        let Some(stamp) = this.stamp else {
+                            return;
+                        };
+                        let changed = current != stamp && Some(current) != this.ignored_stamp;
+                        if changed {
+                            this.external_stamp = Some(current);
+                        }
+                        if this.disk_changed != changed {
+                            this.disk_changed = changed;
+                            if !changed {
+                                this.external_stamp = None;
+                            }
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         if !event.modifiers.secondary(cx) {
             self.scroll_accum = 0.0;
@@ -709,6 +1080,11 @@ impl Render for EditorWindow {
             .on_action(cx.listener(Self::on_zoom_in))
             .on_action(cx.listener(Self::on_zoom_out))
             .on_action(cx.listener(Self::on_zoom_reset))
+            .on_action(cx.listener(Self::on_reload_editor))
+            .on_action(cx.listener(Self::on_toggle_readonly))
+            .on_action(cx.listener(Self::on_indent_block))
+            .on_action(cx.listener(Self::on_outdent_block))
+            .on_action(cx.listener(Self::on_jump_to_bracket))
             .on_scroll(cx.listener(Self::on_scroll))
             .bg(background)
             .text_color(foreground)

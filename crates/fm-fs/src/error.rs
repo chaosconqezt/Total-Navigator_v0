@@ -12,10 +12,18 @@ pub enum FsError {
     NotADirectory(PathBuf),
     NotText(PathBuf),
     PermissionDenied(PathBuf),
-    OutsideSandbox { path: PathBuf, root: PathBuf },
+    OutsideSandbox {
+        path: PathBuf,
+        root: PathBuf,
+    },
+    /// Файл изменился между построением индекса и чтением.
+    Changed(PathBuf),
     Canceled,
     Watch(String),
-    Io { path: PathBuf, message: String },
+    Io {
+        path: PathBuf,
+        message: String,
+    },
 }
 
 impl FsError {
@@ -41,6 +49,7 @@ impl FsError {
             | Self::PermissionDenied(path)
             | Self::Io { path, .. } => Some(path),
             Self::OutsideSandbox { path, .. } => Some(path),
+            Self::Changed(path) => Some(path),
             Self::Canceled => None,
             Self::Watch(_) => None,
         }
@@ -61,6 +70,7 @@ impl std::fmt::Display for FsError {
                 root.display()
             ),
             Self::Canceled => write!(f, "operation canceled"),
+            Self::Changed(path) => write!(f, "file changed: {}", path.display()),
             Self::Watch(message) => write!(f, "watcher: {message}"),
             Self::Io { path, message } => write!(f, "{}: {message}", path.display()),
         }

@@ -30,6 +30,8 @@ pub enum JobKind {
     Move,
     Delete,
     Rename,
+    MassRename,
+    ChangeAttributes,
     Create,
     CheckConflicts,
     Measure,

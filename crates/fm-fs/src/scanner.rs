@@ -35,7 +35,10 @@ pub fn scan_dir(path: impl AsRef<Path>) -> Result<ScanResult, FsError> {
         };
         let entry_path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        let metadata = match std::fs::symlink_metadata(&entry_path) {
+        // На Windows `DirEntry::metadata` отдаёт данные, уже полученные
+        // `FindFirstFile`, — отдельный `symlink_metadata` по пути был бы
+        // лишним обращением к ФС на каждую запись.
+        let metadata = match entry.metadata() {
             Ok(metadata) => metadata,
             Err(_) => {
                 result.skipped += 1;
@@ -53,7 +56,7 @@ pub fn scan_dir(path: impl AsRef<Path>) -> Result<ScanResult, FsError> {
         };
         // Ссылка или junction на каталог должна вести себя как каталог:
         // Enter навигирует в неё, а F3/F4 не пытаются открыть её как файл.
-        let is_link = file_type.is_symlink() || is_reparse_point(&metadata);
+        let is_link = file_type.is_symlink() || crate::platform::is_reparse_point(&metadata);
         let dir_target = kind != EntryKind::Directory
             && is_link
             && std::fs::metadata(&entry_path)
@@ -76,20 +79,91 @@ pub fn scan_dir(path: impl AsRef<Path>) -> Result<ScanResult, FsError> {
     Ok(result)
 }
 
+/// Глубина рекурсии Branch View: защита от патологических деревьев.
+const MAX_BRANCH_DEPTH: usize = 128;
+
+/// Читает дерево вложенных каталогов плоским списком файлов.
+///
+/// Возвращаются только файлы: каталоги — это контейнеры, а не строки списка.
+/// `FileEntry::name` содержит путь относительно корня, чтобы одинаковые имена
+/// из разных подпапок различались и правильно сортировались. Симлинки и
+/// junction на каталоги не раскрываются, поэтому обход не зацикливается и не
+/// выходит за пределы дерева.
+pub fn scan_branch(path: impl AsRef<Path>) -> Result<ScanResult, FsError> {
+    let path = path.as_ref();
+    if !path.is_dir() {
+        return Err(FsError::NotADirectory(path.to_path_buf()));
+    }
+
+    let mut result = ScanResult::default();
+    walk_branch(path, Path::new(""), 0, &mut result);
+    Ok(result)
+}
+
+fn walk_branch(dir: &Path, relative: &Path, depth: usize, result: &mut ScanResult) {
+    if depth > MAX_BRANCH_DEPTH {
+        result.skipped += 1;
+        return;
+    }
+    let Ok(reader) = std::fs::read_dir(dir) else {
+        result.skipped += 1;
+        return;
+    };
+
+    for entry in reader {
+        let Ok(entry) = entry else {
+            result.skipped += 1;
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let entry_path = entry.path();
+        let Ok(metadata) = entry.metadata() else {
+            result.skipped += 1;
+            continue;
+        };
+        let file_type = metadata.file_type();
+        let kind = if file_type.is_symlink() {
+            EntryKind::Symlink
+        } else if file_type.is_dir() {
+            EntryKind::Directory
+        } else {
+            EntryKind::File
+        };
+        let is_link = file_type.is_symlink() || crate::platform::is_reparse_point(&metadata);
+        let dir_target = kind != EntryKind::Directory
+            && is_link
+            && std::fs::metadata(&entry_path)
+                .map(|target| target.is_dir())
+                .unwrap_or(false);
+        let child_relative = relative.join(&name);
+
+        // Каталоги — только контейнеры; ссылки на каталоги не раскрываем,
+        // чтобы обход не зацикливался и не выходил за дерево.
+        if kind == EntryKind::Directory || dir_target {
+            if !is_link {
+                walk_branch(&entry_path, &child_relative, depth + 1, result);
+            }
+            continue;
+        }
+
+        let display = child_relative.to_string_lossy().into_owned();
+        result.entries.push(
+            FileEntry::new(
+                display,
+                entry_path,
+                kind,
+                metadata.len(),
+                modified(&metadata),
+            )
+            .with_relative(child_relative)
+            .with_hidden(is_hidden(&name, &metadata))
+            .with_readonly(metadata.permissions().readonly()),
+        );
+    }
+}
+
 fn modified(metadata: &std::fs::Metadata) -> Option<SystemTime> {
     metadata.modified().ok()
-}
-
-#[cfg(target_os = "windows")]
-fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-#[cfg(not(target_os = "windows"))]
-fn is_reparse_point(_metadata: &std::fs::Metadata) -> bool {
-    false
 }
 
 #[cfg(target_os = "windows")]
@@ -184,6 +258,44 @@ mod tests {
             .expect("folder");
         assert!(folder.is_dir());
         assert_eq!(folder.size(), 0);
+    }
+
+    #[test]
+    fn branch_scan_lists_nested_files_with_relative_names() {
+        let temp = TempDir::new("branch");
+        fs::create_dir_all(temp.path.join("sub").join("deep")).expect("tree");
+        fs::write(temp.path.join("root.txt"), b"root").expect("root file");
+        fs::write(temp.path.join("sub").join("child.txt"), b"child").expect("child file");
+        fs::write(temp.path.join("sub").join("deep").join("leaf.txt"), b"leaf").expect("leaf");
+
+        let result = scan_branch(&temp.path).expect("scan");
+        let mut names: Vec<String> = result
+            .entries
+            .iter()
+            .map(|entry| entry.name().to_string())
+            .collect();
+        names.sort();
+        let mut expected = vec![
+            "root.txt".to_string(),
+            Path::new("sub")
+                .join("child.txt")
+                .to_string_lossy()
+                .into_owned(),
+            Path::new("sub")
+                .join("deep")
+                .join("leaf.txt")
+                .to_string_lossy()
+                .into_owned(),
+        ];
+        expected.sort();
+        assert_eq!(names, expected);
+        assert!(result.entries.iter().all(|entry| !entry.is_dir()));
+        assert!(
+            result
+                .entries
+                .iter()
+                .all(|entry| entry.relative().is_some())
+        );
     }
 
     #[test]

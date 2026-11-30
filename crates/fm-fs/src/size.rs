@@ -36,7 +36,7 @@ fn sum_dir(path: &Path, depth: usize) -> u64 {
             continue;
         };
         let file_type = metadata.file_type();
-        if file_type.is_symlink() || is_reparse_point(&metadata) {
+        if file_type.is_symlink() || crate::platform::is_reparse_point(&metadata) {
             continue;
         }
         if file_type.is_dir() {
@@ -46,16 +46,4 @@ fn sum_dir(path: &Path, depth: usize) -> u64 {
         }
     }
     total
-}
-
-#[cfg(target_os = "windows")]
-fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-#[cfg(not(target_os = "windows"))]
-fn is_reparse_point(_metadata: &std::fs::Metadata) -> bool {
-    false
 }

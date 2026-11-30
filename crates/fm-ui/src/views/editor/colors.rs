@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 
 use super::EditorWindow;
-use super::validation::JsonStatus;
+use super::validation::CheckStatus;
 use crate::theme;
 use crate::theme::TextToken as _;
 
@@ -82,7 +82,7 @@ impl EditorWindow {
                 );
             }
         }
-        if let JsonStatus::Invalid(error) = &self.json {
+        if let CheckStatus::Invalid { error, .. } = &self.check {
             decorations.push(
                 gpui_kit::component::input::GutterDecoration::new(error.range.clone())
                     .with_color(danger),
@@ -113,7 +113,14 @@ impl EditorWindow {
                 window,
                 move |this, _, event: &ColorPickerEvent, window, cx| {
                     if let ColorPickerEvent::Change(Some(color)) = event {
-                        this.apply_color(entity.clone(), color_hex(*color), window, cx);
+                        // Текстовый HEX в коде — только 6 цифр. Альфа-слайдер
+                        // пикера не прячется API, поэтому значение принудительно
+                        // делаем непрозрачным: иначе палитра и gutter разойдутся.
+                        let opaque = color.opacity(1.0);
+                        if (color.a - 1.0).abs() > f32::EPSILON {
+                            entity.update(cx, |state, cx| state.set_value(opaque, window, cx));
+                        }
+                        this.apply_color(entity.clone(), color_hex(opaque), window, cx);
                     }
                 },
             );
@@ -136,6 +143,11 @@ impl EditorWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.readonly {
+            self.notice = Some(rust_i18n::t!("editor.readonly_notice").to_string());
+            cx.notify();
+            return;
+        }
         let Some(swatch) = self.swatches.iter().find(|swatch| swatch.picker == picker) else {
             return;
         };
@@ -172,7 +184,7 @@ impl EditorWindow {
                 }
                 this.set_dirty(true, window);
                 this.refresh_editor_colors_now(window, cx);
-                this.schedule_json_check(window, cx);
+                this.schedule_check(window, cx);
                 cx.notify();
             })
             .ok();

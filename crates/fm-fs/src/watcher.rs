@@ -5,6 +5,7 @@
 //! перечитывает список. Так пакетная запись сотни файлов даёт одно обновление,
 //! а не сотню.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -64,6 +65,69 @@ impl DirectoryWatcher {
             })?;
         self.watched = Some(target.clone());
         Ok(())
+    }
+
+    /// Снимает накопленный флаг изменений.
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::Relaxed)
+    }
+}
+
+/// Watcher одного файла для автообновления превью.
+///
+/// Наблюдается родительский каталог, а не сам файл: сохранение через
+/// временный файл и замену по rename не должно отписывать watcher. События
+/// других файлов в каталоге игнорируются по имени.
+pub struct FileWatcher {
+    /// Держит watcher живым; поле не читается.
+    _watcher: RecommendedWatcher,
+    dirty: Arc<AtomicBool>,
+}
+
+impl FileWatcher {
+    /// Создаёт watcher; ошибка означает, что автообновление недоступно.
+    pub fn new(path: impl AsRef<Path>) -> Result<Self, FsError> {
+        let path = path.as_ref();
+        let parent = path
+            .parent()
+            .ok_or_else(|| FsError::Watch("the file has no parent directory".to_string()))?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_lowercase);
+
+        let dirty = Arc::new(AtomicBool::new(false));
+        let flag = dirty.clone();
+        let mut watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                let Ok(event) = event else {
+                    return;
+                };
+                // Чтение файла тоже может приходить событием Access; его
+                // нельзя считать изменением, иначе автообновление зациклится.
+                if matches!(event.kind, notify::EventKind::Access(_)) {
+                    return;
+                }
+                let changed = event.paths.iter().any(|event_path| {
+                    event_path
+                        .file_name()
+                        .and_then(|candidate| candidate.to_str())
+                        .zip(name.as_deref())
+                        .is_some_and(|(candidate, name)| candidate.to_lowercase() == name)
+                });
+                if changed {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            })
+            .map_err(|error| FsError::Watch(error.to_string()))?;
+        watcher
+            .watch(parent, RecursiveMode::NonRecursive)
+            .map_err(|error| FsError::Watch(error.to_string()))?;
+
+        Ok(Self {
+            _watcher: watcher,
+            dirty,
+        })
     }
 
     /// Снимает накопленный флаг изменений.

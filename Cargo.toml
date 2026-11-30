@@ -21,6 +21,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 encoding_rs = "0.8"
 gpui-kit = "0.11.0"
 gpui-kit-theme = { path = "../gpui-kit-theme" }
+jiff = "1.0"
 notify = "8"
 rust-i18n = "4.2"
 serde = { version = "1", features = ["derive"] }
@@ -29,6 +30,7 @@ sys-locale = { version = "0.3", default-features = false }
 sysinfo = { version = "0.31", default-features = false, features = ["disk"] }
 toml = "0.8"
 trash = "5"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [profile.dev]
 opt-level = 0
@@ -36,11 +38,11 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 3
+debug = false
 
 [profile.release]
-opt-level = "z"
-lto = true
-codegen-units = 1
+opt-level = "s"
+lto = "thin"
 strip = true
 panic = "abort"
 debug = false

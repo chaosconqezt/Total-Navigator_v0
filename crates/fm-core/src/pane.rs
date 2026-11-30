@@ -16,6 +16,36 @@ pub enum Activation {
     Open(PathBuf),
 }
 
+/// Отмечена ли реальная строка. Синтетическая `..` не отмечается никогда:
+/// её путь может совпасть с отмеченным каталогом, через который прошла
+/// навигация.
+pub fn row_is_marked(marked: &BTreeSet<PathBuf>, entry: &FileEntry) -> bool {
+    !entry.is_parent() && marked.contains(entry.path())
+}
+
+/// Как вкладка показывает содержимое каталога.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PaneView {
+    /// Подробный список с колонками.
+    #[default]
+    List,
+    /// Сетка эскизов, как `Ctrl+Shift+F1` в Total Commander.
+    Thumbnails,
+}
+
+impl PaneView {
+    pub fn is_thumbnails(self) -> bool {
+        matches!(self, Self::Thumbnails)
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::List => Self::Thumbnails,
+            Self::Thumbnails => Self::List,
+        }
+    }
+}
+
 /// Одна вкладка панели: источник, строки списка, курсор и отметки.
 ///
 /// `rows` — уже отфильтрованный и отсортированный срез `entries`; он живёт в
@@ -26,11 +56,19 @@ pub struct PaneTab {
     entries: Vec<FileEntry>,
     rows: Rc<Vec<FileEntry>>,
     cursor: usize,
-    anchor: Option<usize>,
+    /// Path where the current Shift range started; survives sorting by path.
+    anchor: Option<PathBuf>,
+    /// Marks captured when the range started: extending replaces the range
+    /// instead of accumulating rows.
+    marks_before_range: Option<BTreeSet<PathBuf>>,
+    /// Whether the range includes the row under the cursor (Shift+click) or
+    /// stops before it (Shift+arrow, as in Total Commander).
+    range_includes_cursor: bool,
     marked: Rc<BTreeSet<PathBuf>>,
     sort: SortSpec,
     filter: Filter,
     show_hidden: bool,
+    view: PaneView,
     history: Vec<PaneSource>,
     history_pos: usize,
 }
@@ -49,10 +87,13 @@ impl PaneTab {
             rows: Rc::new(Vec::new()),
             cursor: 0,
             anchor: None,
+            marks_before_range: None,
+            range_includes_cursor: false,
             marked: Rc::new(BTreeSet::new()),
             sort: SortSpec::default(),
             filter: Filter::default(),
             show_hidden: true,
+            view: PaneView::List,
             history_pos: 0,
         }
     }
@@ -139,6 +180,21 @@ impl PaneTab {
 
     pub fn is_showing_hidden(&self) -> bool {
         self.show_hidden
+    }
+
+    /// Текущий режим отображения вкладки.
+    pub fn view(&self) -> PaneView {
+        self.view
+    }
+
+    pub fn set_view(&mut self, view: PaneView) {
+        self.view = view;
+    }
+
+    /// Переключает список и сетку эскизов.
+    pub fn toggle_view(&mut self) -> PaneView {
+        self.view = self.view.toggled();
+        self.view
     }
 
     /// Показывает или прячет элементы с атрибутом «скрытый».
@@ -255,20 +311,38 @@ impl PaneTab {
     }
 
     /// Ставит курсор на конкретную строку.
+    ///
+    /// Первый Shift-переход запоминает путь под курсором и снимок отметок;
+    /// каждый следующий пересобирает диапазон от этого пути. Диапазон
+    /// включает якорь и не включает строку под курсором, поэтому возврат
+    /// курсора к якорю снимает все строки, отмеченные растягиванием.
     pub fn set_cursor(&mut self, index: usize, extend: bool) {
+        self.set_cursor_range(index, extend, false);
+    }
+
+    /// Shift-клик: диапазон включает элемент, по которому кликнули.
+    pub fn extend_cursor_to(&mut self, index: usize) {
+        self.set_cursor_range(index, true, true);
+    }
+
+    fn set_cursor_range(&mut self, index: usize, extend: bool, include_cursor: bool) {
         if self.rows.is_empty() {
             self.cursor = 0;
+            self.clear_range();
             return;
         }
         let index = index.min(self.rows.len() - 1);
         if extend {
-            self.anchor.get_or_insert(self.cursor);
-        } else {
-            self.anchor = None;
-        }
-        self.cursor = index;
-        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some(self.rows[self.cursor].path().to_path_buf());
+                self.marks_before_range = Some(self.marked.as_ref().clone());
+            }
+            self.range_includes_cursor = include_cursor;
+            self.cursor = index;
             self.mark_range_to_cursor();
+        } else {
+            self.clear_range();
+            self.cursor = index;
         }
     }
 
@@ -286,7 +360,6 @@ impl PaneTab {
     pub fn toggle_mark(&mut self) {
         let cursor = self.cursor;
         if self.toggle_mark_at(cursor) {
-            self.anchor = None;
             self.move_cursor(1, false);
         }
     }
@@ -305,10 +378,12 @@ impl PaneTab {
         if !marked.remove(&path) {
             marked.insert(path);
         }
+        self.clear_range();
         true
     }
 
     pub fn mark_all(&mut self) {
+        self.clear_range();
         let marked = Rc::make_mut(&mut self.marked);
         for entry in self.rows.iter().filter(|entry| !entry.is_parent()) {
             marked.insert(entry.path().to_path_buf());
@@ -316,6 +391,7 @@ impl PaneTab {
     }
 
     pub fn invert_marks(&mut self) {
+        self.clear_range();
         let marked = Rc::make_mut(&mut self.marked);
         for entry in self.rows.iter().filter(|entry| !entry.is_parent()) {
             let path = entry.path().to_path_buf();
@@ -325,7 +401,57 @@ impl PaneTab {
         }
     }
 
+    /// Отмечает видимые строки, подходящие под маску; возвращает число новых.
+    pub fn mark_by_mask(&mut self, mask: &str) -> usize {
+        self.clear_range();
+        let mut count = 0;
+        let marked = Rc::make_mut(&mut self.marked);
+        for entry in self.rows.iter().filter(|entry| !entry.is_parent()) {
+            if crate::mask::matches_any(entry.name(), mask)
+                && marked.insert(entry.path().to_path_buf())
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Снимает отметки с видимых строк, подходящих под маску.
+    pub fn unmark_by_mask(&mut self, mask: &str) -> usize {
+        self.clear_range();
+        let mut count = 0;
+        let marked = Rc::make_mut(&mut self.marked);
+        for entry in self.rows.iter().filter(|entry| !entry.is_parent()) {
+            if crate::mask::matches_any(entry.name(), mask) && marked.remove(entry.path()) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Отмечает видимые файлы и каталоги с тем же расширением, что у файла
+    /// под курсором.
+    pub fn mark_same_extension(&mut self) -> usize {
+        let Some(current) = self.current() else {
+            return 0;
+        };
+        if current.is_parent() || current.is_dir() {
+            return 0;
+        }
+        let extension = current.extension();
+        self.clear_range();
+        let mut count = 0;
+        let marked = Rc::make_mut(&mut self.marked);
+        for entry in self.rows.iter().filter(|entry| !entry.is_parent()) {
+            if entry.extension() == extension && marked.insert(entry.path().to_path_buf()) {
+                count += 1;
+            }
+        }
+        count
+    }
+
     pub fn clear_marks(&mut self) {
+        self.clear_range();
         self.marked = Rc::new(BTreeSet::new());
     }
 
@@ -343,7 +469,7 @@ impl PaneTab {
         let mut count = 0;
         let mut size = 0;
         for entry in self.entries.iter() {
-            if !entry.is_parent() && self.marked.contains(entry.path()) {
+            if row_is_marked(&self.marked, entry) {
                 count += 1;
                 size += entry.size();
             }
@@ -351,15 +477,32 @@ impl PaneTab {
         (count, size)
     }
 
+    /// Число видимых отметок: строки текущего списка, которые отмечены.
+    ///
+    /// Именно это значение должно гасить действия и показывать счётчик:
+    /// отметки из другого каталога не делают F5/F6/F8 доступными.
+    pub fn visible_mark_count(&self) -> usize {
+        self.marked_stats().0
+    }
+
+    pub fn has_visible_marks(&self) -> bool {
+        self.visible_mark_count() > 0
+    }
+
     /// Пути, к которым применяется файловая операция: отметки, иначе курсор.
+    ///
+    /// Отметки живут на вкладке и переживают навигацию. Если в текущем
+    /// каталоге ни одна отметка не видна (остались из другого каталога),
+    /// операция работает по курсору, а не молча ничего не делает.
     pub fn targets(&self) -> Vec<PathBuf> {
-        if !self.marked.is_empty() {
-            return self
-                .entries
-                .iter()
-                .filter(|entry| !entry.is_parent() && self.marked.contains(entry.path()))
-                .map(|entry| entry.path().to_path_buf())
-                .collect();
+        let targets: Vec<PathBuf> = self
+            .entries
+            .iter()
+            .filter(|entry| row_is_marked(&self.marked, entry))
+            .map(|entry| entry.path().to_path_buf())
+            .collect();
+        if !targets.is_empty() {
+            return targets;
         }
         match self.current() {
             Some(entry) if !entry.is_parent() => vec![entry.path().to_path_buf()],
@@ -398,27 +541,56 @@ impl PaneTab {
         self.entries.clear();
         self.rows = Rc::new(Vec::new());
         self.cursor = 0;
-        self.anchor = None;
-        self.marked = Rc::new(BTreeSet::new());
+        self.clear_range();
+        // Отметки переживают навигацию: вернувшись в каталог, пользователь
+        // находит прежний набор. Фильтр — транзиентный, он сбрасывается.
         self.filter.clear();
         source
     }
 
     fn mark_range_to_cursor(&mut self) {
-        let Some(anchor) = self.anchor else {
+        let Some(anchor) = self.anchor.clone() else {
             return;
         };
-        let (start, end) = if anchor <= self.cursor {
-            (anchor, self.cursor)
-        } else {
-            (self.cursor, anchor)
+        let Some(before) = self.marks_before_range.clone() else {
+            return;
         };
-        let marked = Rc::make_mut(&mut self.marked);
-        for entry in &self.rows[start..=end] {
+        let Some(anchor_index) = self.rows.iter().position(|entry| entry.path() == anchor) else {
+            // The anchor disappeared under a filter: restore the snapshot
+            // instead of leaving a range without a visible start.
+            self.marked = Rc::new(before);
+            self.clear_range();
+            return;
+        };
+        // Строка под курсором — это цель движения, а не часть выделения:
+        // Shift+стрелка отмечает пройденный путь и не захватывает лишний
+        // элемент, на который курсор только что встал. Возврат к якорю даёт
+        // пустой диапазон и снимает отметки, поставленные растягиванием.
+        // Shift+клик, наоборот, включает элемент, по которому кликнули.
+        let (start, end) = if self.range_includes_cursor {
+            if anchor_index <= self.cursor {
+                (anchor_index, self.cursor + 1)
+            } else {
+                (self.cursor, anchor_index + 1)
+            }
+        } else if anchor_index < self.cursor {
+            (anchor_index, self.cursor)
+        } else {
+            (self.cursor + 1, anchor_index + 1)
+        };
+        let mut marked = before;
+        for entry in &self.rows[start..end] {
             if !entry.is_parent() {
                 marked.insert(entry.path().to_path_buf());
             }
         }
+        self.marked = Rc::new(marked);
+    }
+
+    fn clear_range(&mut self) {
+        self.anchor = None;
+        self.marks_before_range = None;
+        self.range_includes_cursor = false;
     }
 
     fn rebuild(&mut self) {
@@ -442,11 +614,27 @@ impl PaneTab {
         }
 
         self.rows = Rc::new(rows);
-        self.anchor = None;
         if self.rows.is_empty() {
             self.cursor = 0;
-        } else {
-            self.cursor = self.cursor.min(self.rows.len() - 1);
+            if self.anchor.is_some() {
+                self.marked = Rc::new(self.marks_before_range.clone().unwrap_or_default());
+                self.clear_range();
+            }
+            return;
+        }
+
+        self.cursor = self.cursor.min(self.rows.len() - 1);
+        if self.anchor.is_some() {
+            let anchor_exists = self
+                .anchor
+                .as_ref()
+                .is_some_and(|anchor| self.rows.iter().any(|entry| entry.path() == anchor));
+            if anchor_exists {
+                self.mark_range_to_cursor();
+            } else {
+                self.marked = Rc::new(self.marks_before_range.clone().unwrap_or_default());
+                self.clear_range();
+            }
         }
     }
 }
@@ -491,12 +679,15 @@ impl Pane {
     }
 
     /// Закрывает вкладку; последнюю закрыть нельзя.
+    ///
+    /// Активная вкладка остаётся на своей позиции: следующая сдвигается на
+    /// место закрытой, поэтому курсор не прыгает назад по ленте.
     pub fn close_tab(&mut self, index: usize) -> bool {
         if self.tabs.len() <= 1 || index >= self.tabs.len() {
             return false;
         }
         self.tabs.remove(index);
-        if self.active >= index && self.active > 0 {
+        if index < self.active {
             self.active -= 1;
         }
         self.active = self.active.min(self.tabs.len() - 1);

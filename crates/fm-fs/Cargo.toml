@@ -11,3 +11,6 @@ fm-core.workspace = true
 notify.workspace = true
 sysinfo.workspace = true
 trash.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

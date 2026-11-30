@@ -1,9 +1,10 @@
 mod support;
 
 use std::fs;
+use std::io::Write as _;
 
 use fm_core::CancelToken;
-use fm_fs::{MAX_LINE_BYTES, PagedFile, TextEncoding};
+use fm_fs::{IndexUpdate, MAX_LINE_BYTES, PagedFile, TextEncoding};
 use support::TempDir;
 
 fn paged(path: &std::path::Path, encoding: TextEncoding) -> PagedFile {
@@ -144,4 +145,97 @@ fn empty_file_has_no_lines() {
 
     assert_eq!(file.known_line_count(), Some(0));
     assert!(file.read_lines(0, 1).expect("lines").is_empty());
+}
+
+#[test]
+fn appending_extends_the_index_without_rebuilding_it() {
+    let temp = TempDir::new("paged-append");
+    let path = temp.path().join("growing.log");
+    fs::write(&path, b"one\ntwo\n").expect("write");
+    let file = paged(&path, TextEncoding::Utf8);
+    file.build_index(&CancelToken::new(), |_| {})
+        .expect("index");
+    assert_eq!(file.known_line_count(), Some(2));
+
+    let mut handle = fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("open for append");
+    handle.write_all(b"three\n").expect("append");
+    drop(handle);
+
+    assert_eq!(file.refresh().expect("refresh"), IndexUpdate::Appended);
+    assert_eq!(file.known_line_count(), Some(3));
+    assert_eq!(
+        file.read_lines(0, 3).expect("lines"),
+        vec!["one", "two", "three"]
+    );
+}
+
+#[test]
+fn appending_to_an_unterminated_line_keeps_it_one_line() {
+    let temp = TempDir::new("paged-append-partial");
+    let path = temp.path().join("growing.log");
+    fs::write(&path, b"one\ntwo").expect("write");
+    let file = paged(&path, TextEncoding::Utf8);
+    file.build_index(&CancelToken::new(), |_| {})
+        .expect("index");
+    assert_eq!(file.known_line_count(), Some(2));
+
+    let mut handle = fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("open for append");
+    handle.write_all(b" cont\nthree\n").expect("append");
+    drop(handle);
+
+    assert_eq!(file.refresh().expect("refresh"), IndexUpdate::Appended);
+    assert_eq!(file.known_line_count(), Some(3));
+    assert_eq!(
+        file.read_lines(0, 3).expect("lines"),
+        vec!["one", "two cont", "three"]
+    );
+}
+
+#[test]
+fn replacing_the_file_resets_the_index() {
+    let temp = TempDir::new("paged-replace");
+    let path = temp.path().join("notes.txt");
+    fs::write(&path, b"one\ntwo\n").expect("write");
+    let file = paged(&path, TextEncoding::Utf8);
+    file.build_index(&CancelToken::new(), |_| {})
+        .expect("index");
+    assert_eq!(file.known_line_count(), Some(2));
+
+    let replacement = temp.path().join("replacement.tmp");
+    fs::write(&replacement, b"alpha\nbeta\ngamma\n").expect("write replacement");
+    fs::rename(&replacement, &path).expect("replace by rename");
+    assert_eq!(file.refresh().expect("refresh"), IndexUpdate::Reset);
+    assert_eq!(file.known_line_count(), None);
+
+    file.build_index(&CancelToken::new(), |_| {})
+        .expect("index");
+    assert_eq!(
+        file.read_lines(0, 3).expect("lines"),
+        vec!["alpha", "beta", "gamma"]
+    );
+}
+
+#[test]
+fn replaced_file_is_flagged_on_read() {
+    let temp = TempDir::new("paged-replace-read");
+    let path = temp.path().join("notes.txt");
+    fs::write(&path, b"one\ntwo\n").expect("write");
+    let file = paged(&path, TextEncoding::Utf8);
+    file.build_index(&CancelToken::new(), |_| {})
+        .expect("index");
+
+    let replacement = temp.path().join("replacement.tmp");
+    fs::write(&replacement, b"different\ncontent\n").expect("write replacement");
+    fs::rename(&replacement, &path).expect("replace by rename");
+
+    assert!(matches!(
+        file.read_lines(0, 1),
+        Err(fm_fs::FsError::Changed(_))
+    ));
 }

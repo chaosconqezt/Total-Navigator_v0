@@ -5,16 +5,21 @@
 //! `INDEX_STRIDE` строк от ближайшей контрольной точки. Пока индекс не готов,
 //! `known_line_count()` возвращает `None`, а `partial_line_count()` — уже
 //! проиндексированный префикс.
+//!
+//! Индекс принадлежит этому модулю вместе со снимком метаданных файла.
+//! Дописывание в конец продолжает индекс без повторного чтения префикса;
+//! подмена файла сбрасывает индекс, и читатель получает [`FsError::Changed`].
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use fm_core::CancelToken;
 
 use crate::error::FsError;
-use crate::textfile::{TextEncoding, decode_file_bytes};
+use crate::textfile::{FileStamp, TextEncoding, decode_file_bytes, stamp_of};
 
 /// Сколько строк в одной странице превью.
 pub const PREVIEW_PAGE_LINES: usize = 256;
@@ -39,6 +44,17 @@ pub struct IndexProgress {
     pub complete: bool,
 }
 
+/// Что случилось с индексом при сверке с файлом.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexUpdate {
+    /// Файл не менялся.
+    Unchanged,
+    /// Файл вырос, индекс дополнен хвостом.
+    Appended,
+    /// Файл подменён или сокращён: индекс очищен, нужен новый проход.
+    Reset,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Checkpoint {
     line: usize,
@@ -47,29 +63,30 @@ struct Checkpoint {
 
 /// Индекс начала строк. Хранится в `RwLock`: воркер дописывает, читатели
 /// забирают контрольные точки и читают файл независимо.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct LineIndex {
     checkpoints: Vec<Checkpoint>,
     lines: usize,
     complete: bool,
+    /// Сколько байт файла уже покрыто индексом.
+    size: u64,
+    /// Последняя проиндексированная строка завершилась переводом строки.
+    ends_with_newline: bool,
+}
+
+impl Default for LineIndex {
+    fn default() -> Self {
+        Self {
+            checkpoints: vec![Checkpoint { line: 0, offset: 0 }],
+            lines: 0,
+            complete: false,
+            size: 0,
+            ends_with_newline: true,
+        }
+    }
 }
 
 impl LineIndex {
-    fn new(size: u64) -> Self {
-        if size == 0 {
-            return Self {
-                checkpoints: Vec::new(),
-                lines: 0,
-                complete: false,
-            };
-        }
-        Self {
-            checkpoints: vec![Checkpoint { line: 0, offset: 0 }],
-            lines: 1,
-            complete: false,
-        }
-    }
-
     fn checkpoint_for(&self, line: usize) -> Checkpoint {
         let position = self
             .checkpoints
@@ -82,18 +99,44 @@ impl LineIndex {
 #[derive(Clone, Debug)]
 pub struct PagedFile {
     path: PathBuf,
-    size: u64,
+    size: Arc<AtomicU64>,
     encoding: TextEncoding,
     index: Arc<RwLock<LineIndex>>,
+    /// Снимок файла, которому соответствует индекс. `None` — файл ещё не
+    /// сверялся; такой индекс нельзя считать актуальным.
+    stamp: Arc<RwLock<Option<FileStamp>>>,
+    /// Идентичность записи: rename поверх файла меняет её, дописывание — нет.
+    identity: Arc<RwLock<Option<u64>>>,
+    /// Хвост уже проиндексированного префикса: ловит подмену, которую
+    /// `rename` сохранил с тем же временем создания.
+    tail: Arc<RwLock<Option<TailSignature>>>,
 }
+
+/// Короткий отпечаток конца проиндексированного префикса.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TailSignature {
+    len: usize,
+    hash: u64,
+}
+
+/// Сколько байт хвоста сверяем перед дописыванием.
+const TAIL_BYTES: u64 = 4096;
 
 impl PagedFile {
     pub fn new(path: impl Into<PathBuf>, size: u64, encoding: TextEncoding) -> Self {
+        let path = path.into();
+        let metadata = std::fs::metadata(&path).ok();
+        let stamp = metadata.as_ref().map(stamp_of);
+        let identity = metadata.as_ref().and_then(file_identity);
+        let current_size = stamp.map_or(size, |stamp| stamp.len);
         Self {
-            path: path.into(),
-            size,
+            path,
+            size: Arc::new(AtomicU64::new(current_size)),
             encoding,
-            index: Arc::new(RwLock::new(LineIndex::new(size))),
+            index: Arc::new(RwLock::new(LineIndex::default())),
+            stamp: Arc::new(RwLock::new(stamp)),
+            identity: Arc::new(RwLock::new(identity)),
+            tail: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -102,7 +145,7 @@ impl PagedFile {
     }
 
     pub fn size(&self) -> u64 {
-        self.size
+        self.size.load(Ordering::Relaxed)
     }
 
     pub fn encoding(&self) -> TextEncoding {
@@ -124,21 +167,79 @@ impl PagedFile {
         read_index(&self.index).complete
     }
 
+    /// Сверяет индекс с файлом. Дописывание продолжает индекс, подмена или
+    /// сокращение очищают его: `read_lines` после этого вернёт `Changed`.
+    pub fn refresh(&self) -> Result<IndexUpdate, FsError> {
+        let metadata =
+            std::fs::metadata(&self.path).map_err(|error| FsError::io(&self.path, &error))?;
+        let current = stamp_of(&metadata);
+        let current_identity = file_identity(&metadata);
+        let stored = *read_stamp(&self.stamp);
+        if stored == Some(current) {
+            return Ok(IndexUpdate::Unchanged);
+        }
+
+        let (old_size, old_lines, old_ends) = {
+            let index = read_index(&self.index);
+            (index.size, index.lines, index.ends_with_newline)
+        };
+        let replaced = matches!(
+            (*read_identity(&self.identity), current_identity),
+            (Some(stored), Some(current)) if stored != current
+        );
+        let replaced = replaced
+            || (old_size > 0
+                && !match (*read_tail(&self.tail), self.read_tail(old_size)?) {
+                    (Some(stored), Some(current)) => stored == current,
+                    _ => true,
+                });
+
+        // Дописывать можно и неполный индекс: хвост уже проиндексированного
+        // префикса проверен, поэтому продолжение не требует перечитывания.
+        if !replaced && current.len > old_size {
+            self.extend_index(old_size, old_lines, old_ends, current)?;
+            return Ok(IndexUpdate::Appended);
+        }
+
+        {
+            let mut index = write_index(&self.index);
+            *index = LineIndex::default();
+        }
+        *write_stamp(&self.stamp) = Some(current);
+        *write_identity(&self.identity) = current_identity;
+        *write_tail(&self.tail) = None;
+        self.size.store(current.len, Ordering::Relaxed);
+        Ok(IndexUpdate::Reset)
+    }
+
     /// Строит индекс в фоне. Повторный вызов после завершения — no-op.
     pub fn build_index(
         &self,
         cancel: &CancelToken,
         mut report: impl FnMut(IndexProgress),
     ) -> Result<(), FsError> {
-        if self.is_indexed() {
+        let start_metadata =
+            std::fs::metadata(&self.path).map_err(|error| FsError::io(&self.path, &error))?;
+        let start_stamp = stamp_of(&start_metadata);
+        let start_identity = file_identity(&start_metadata);
+        if self.is_indexed() && *read_stamp(&self.stamp) == Some(start_stamp) {
             return Ok(());
         }
-        if self.size == 0 {
-            let mut index = write_index(&self.index);
-            index.complete = true;
-            index.lines = 0;
-            index.checkpoints.clear();
-            drop(index);
+        *write_identity(&self.identity) = start_identity;
+        let size = self.size();
+        if size == 0 {
+            {
+                let mut index = write_index(&self.index);
+                *index = LineIndex {
+                    checkpoints: Vec::new(),
+                    lines: 0,
+                    complete: true,
+                    size: 0,
+                    ends_with_newline: true,
+                };
+            }
+            *write_stamp(&self.stamp) = Some(start_stamp);
+            *write_tail(&self.tail) = None;
             report(IndexProgress {
                 lines: 0,
                 complete: true,
@@ -149,7 +250,10 @@ impl PagedFile {
         let file = File::open(&self.path).map_err(|error| FsError::io(&self.path, &error))?;
         let mut reader = BufReader::with_capacity(READ_BUFFER_BYTES, file);
         let mut line_buffer = Vec::new();
-        let mut local = LineIndex::new(self.size);
+        let mut local = LineIndex {
+            lines: 1,
+            ..LineIndex::default()
+        };
         let mut offset = 0u64;
         let mut line = 0usize;
         let mut since_publish = 0usize;
@@ -157,6 +261,10 @@ impl PagedFile {
         loop {
             if cancel.is_cancelled() {
                 self.publish(&local);
+                // Даже частичный индекс обязан помнить хвост: иначе
+                // `refresh` не отличит дописывание от подмены файла, когда
+                // идентичность записи недоступна.
+                *write_tail(&self.tail) = self.read_tail(local.size)?;
                 return Err(FsError::Canceled);
             }
 
@@ -169,18 +277,23 @@ impl PagedFile {
             let end = offset + read.consumed as u64;
             offset = end;
             line += 1;
-            if read.newline && end < self.size {
-                local.lines = line + 1;
-                if line.is_multiple_of(INDEX_STRIDE) {
-                    local.checkpoints.push(Checkpoint { line, offset: end });
+            if read.newline {
+                local.ends_with_newline = true;
+                if end < size {
+                    local.lines = line + 1;
+                    if line.is_multiple_of(INDEX_STRIDE) {
+                        local.checkpoints.push(Checkpoint { line, offset: end });
+                    }
+                } else {
+                    // Последняя строка завершилась переводом строки: новой
+                    // строки после неё нет, `str::lines()` тоже не даёт хвоста.
+                    local.lines = line;
                 }
-            } else if read.newline {
-                // Последняя строка завершилась переводом строки: новой строки
-                // после неё нет, `str::lines()` тоже не даёт пустого хвоста.
-                local.lines = line;
             } else {
+                local.ends_with_newline = false;
                 local.lines = line;
             }
+            local.size = offset;
 
             since_publish += 1;
             if since_publish >= PUBLISH_LINES {
@@ -193,29 +306,123 @@ impl PagedFile {
             }
         }
 
-        local.complete = true;
-        if local.lines == 0 && self.size > 0 {
+        if local.lines == 0 && size > 0 {
             local.lines = 1;
         }
+        // Файл мог вырасти, пока мы индексировали префикс. Тогда оставляем
+        // индекс неполным: следующий `refresh` допишет хвост без перечитывания.
+        let stable = self
+            .current_snapshot()
+            .is_ok_and(|(stamp, identity)| stamp == start_stamp && identity == start_identity);
+        local.complete = stable;
+        if stable {
+            *write_stamp(&self.stamp) = Some(start_stamp);
+        }
         self.publish(&local);
+        *write_tail(&self.tail) = self.read_tail(local.size)?;
         report(IndexProgress {
             lines: local.lines,
-            complete: true,
+            complete: local.complete,
         });
         Ok(())
     }
 
+    /// Публикует прогресс индексации.
+    ///
+    /// `local` только дописывает контрольные точки, поэтому копируем лишь
+    /// хвост: на гигабайтных логах полная копия вектора на каждые 4096 строк
+    /// съедала бы заметное время.
     fn publish(&self, local: &LineIndex) {
         let mut index = write_index(&self.index);
-        index.checkpoints.clone_from(&local.checkpoints);
+        if index.checkpoints.len() <= local.checkpoints.len() {
+            let published = index.checkpoints.len();
+            index
+                .checkpoints
+                .extend_from_slice(&local.checkpoints[published..]);
+        } else {
+            index.checkpoints.clone_from(&local.checkpoints);
+        }
         index.lines = local.lines;
         index.complete = local.complete;
+        index.size = local.size;
+        index.ends_with_newline = local.ends_with_newline;
+    }
+
+    /// Дописывает в индекс только хвост выросшего файла.
+    fn extend_index(
+        &self,
+        old_size: u64,
+        old_lines: usize,
+        old_ends_with_newline: bool,
+        current: FileStamp,
+    ) -> Result<(), FsError> {
+        let file = File::open(&self.path).map_err(|error| FsError::io(&self.path, &error))?;
+        let mut reader = BufReader::with_capacity(READ_BUFFER_BYTES, file);
+        reader
+            .seek(SeekFrom::Start(old_size))
+            .map_err(|error| FsError::io(&self.path, &error))?;
+
+        let mut local = read_index(&self.index).clone();
+        local.complete = false;
+        let mut line_buffer = Vec::new();
+        // Если старый файл кончался переводом строки, хвост начинает новую
+        // строку. Иначе он продолжает последнюю — её номер уже посчитан.
+        let mut line = if old_ends_with_newline {
+            old_lines
+        } else {
+            old_lines.saturating_sub(1)
+        };
+        let mut offset = old_size;
+
+        while let Some(read) = read_line(&mut reader, self.encoding, &mut line_buffer, 0)
+            .map_err(|error| FsError::io(&self.path, &error))?
+        {
+            let end = offset + read.consumed as u64;
+            offset = end;
+            line += 1;
+            if read.newline {
+                local.ends_with_newline = true;
+                if end < current.len {
+                    local.lines = line + 1;
+                    if line.is_multiple_of(INDEX_STRIDE) {
+                        local.checkpoints.push(Checkpoint { line, offset: end });
+                    }
+                } else {
+                    local.lines = line;
+                }
+            } else {
+                local.ends_with_newline = false;
+                local.lines = line;
+            }
+            local.size = offset;
+        }
+
+        let stable = self.current_snapshot().is_ok_and(|(stamp, identity)| {
+            stamp == current && identity == *read_identity(&self.identity)
+        });
+        local.complete = stable;
+        if stable {
+            *write_stamp(&self.stamp) = Some(current);
+        }
+        self.publish(&local);
+        *write_tail(&self.tail) = self.read_tail(local.size)?;
+        self.size.store(current.len, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Читает строки `start..start + count`. Возвращает меньше строк, если
     /// дальше конец файла или индекс ещё не дошёл до запрошенного места.
+    ///
+    /// Перед чтением индекс сверяется с файлом. Подмена файла возвращает
+    /// `Changed`: вьюха перечитывает файл, а не показывает строки старой версии.
     pub fn read_lines(&self, start: usize, count: usize) -> Result<Vec<String>, FsError> {
-        if count == 0 || self.size == 0 {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        if self.refresh()? == IndexUpdate::Reset {
+            return Err(FsError::Changed(self.path.clone()));
+        }
+        if self.size() == 0 {
             return Ok(Vec::new());
         }
 
@@ -277,8 +484,12 @@ impl PagedFile {
 
     /// Читает диапазон байт для HEX-режима.
     pub fn read_bytes(&self, offset: u64, len: usize) -> Result<Vec<u8>, FsError> {
-        let offset = offset.min(self.size);
-        let available = self.size - offset;
+        if self.refresh()? == IndexUpdate::Reset {
+            return Err(FsError::Changed(self.path.clone()));
+        }
+        let size = self.size();
+        let offset = offset.min(size);
+        let available = size - offset;
         let len = len.min(available.min(usize::MAX as u64) as usize);
         if len == 0 {
             return Ok(Vec::new());
@@ -291,6 +502,31 @@ impl PagedFile {
         file.read_exact(&mut bytes)
             .map_err(|error| FsError::io(&self.path, &error))?;
         Ok(bytes)
+    }
+
+    fn current_snapshot(&self) -> Result<(FileStamp, Option<u64>), FsError> {
+        let metadata =
+            std::fs::metadata(&self.path).map_err(|error| FsError::io(&self.path, &error))?;
+        Ok((stamp_of(&metadata), file_identity(&metadata)))
+    }
+
+    /// Отпечаток последних байт проиндексированного префикса.
+    fn read_tail(&self, size: u64) -> Result<Option<TailSignature>, FsError> {
+        if size == 0 {
+            return Ok(None);
+        }
+        let len = size.min(TAIL_BYTES) as usize;
+        let start = size - len as u64;
+        let mut file = File::open(&self.path).map_err(|error| FsError::io(&self.path, &error))?;
+        file.seek(SeekFrom::Start(start))
+            .map_err(|error| FsError::io(&self.path, &error))?;
+        let mut bytes = vec![0u8; len];
+        file.read_exact(&mut bytes)
+            .map_err(|error| FsError::io(&self.path, &error))?;
+        Ok(Some(TailSignature {
+            len,
+            hash: hash_bytes(&bytes),
+        }))
     }
 }
 
@@ -414,10 +650,72 @@ fn strip_newline(bytes: &[u8], encoding: TextEncoding) -> &[u8] {
     }
 }
 
+/// Идентичность записи, не зависящая от длины и mtime.
+///
+/// Сохранение через временный файл и `rename` создаёт новую запись, поэтому
+/// индекс нельзя дописывать: это не рост лога, а подмена содержимого.
+/// `None` означает, что платформа не даёт дешёвой идентичности.
+fn file_identity(metadata: &std::fs::Metadata) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(metadata.ino())
+    }
+
+    #[cfg(windows)]
+    {
+        let created = metadata.created().ok()?;
+        let elapsed = created.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some(elapsed.as_nanos() as u64)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
+/// FNV-1a: тот же дешёвый хэш, что у редактора, но локальный для хвоста.
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
 fn read_index(index: &RwLock<LineIndex>) -> RwLockReadGuard<'_, LineIndex> {
     index.read().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn write_index(index: &RwLock<LineIndex>) -> RwLockWriteGuard<'_, LineIndex> {
     index.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn read_stamp(stamp: &RwLock<Option<FileStamp>>) -> RwLockReadGuard<'_, Option<FileStamp>> {
+    stamp.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write_stamp(stamp: &RwLock<Option<FileStamp>>) -> RwLockWriteGuard<'_, Option<FileStamp>> {
+    stamp.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn read_identity(identity: &RwLock<Option<u64>>) -> RwLockReadGuard<'_, Option<u64>> {
+    identity.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write_identity(identity: &RwLock<Option<u64>>) -> RwLockWriteGuard<'_, Option<u64>> {
+    identity.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn read_tail(tail: &RwLock<Option<TailSignature>>) -> RwLockReadGuard<'_, Option<TailSignature>> {
+    tail.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write_tail(tail: &RwLock<Option<TailSignature>>) -> RwLockWriteGuard<'_, Option<TailSignature>> {
+    tail.write().unwrap_or_else(PoisonError::into_inner)
 }

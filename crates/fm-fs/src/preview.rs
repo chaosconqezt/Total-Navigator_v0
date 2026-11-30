@@ -123,6 +123,18 @@ pub fn open_preview(
     })
 }
 
+/// Проверяет сигнатуру изображения, не читая файл целиком.
+///
+/// Синхронная операция для фоновых задач: в UI-потоке не вызывать.
+pub fn probe_image(path: impl AsRef<Path>) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut reader = std::io::Read::take(file, IMAGE_HEADER_LIMIT as u64);
+    let mut header = Vec::with_capacity(IMAGE_HEADER_LIMIT);
+    reader.read_to_end(&mut header).is_ok() && is_image(&header)
+}
+
 /// Формат изображения по сигнатуре. Не полагаемся на расширение файла.
 pub fn is_image(bytes: &[u8]) -> bool {
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";

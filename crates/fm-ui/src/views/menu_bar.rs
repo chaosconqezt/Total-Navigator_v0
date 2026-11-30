@@ -1,376 +1,133 @@
-//! Верхнее меню окна: Файл, Правка, Вид, Навигация, Помощь.
+//! Верхнее меню окна: отрисовка дерева из [`fm_core::menu`].
+//!
+//! Состав, порядок и подписи (ключи i18n) живут в `fm-core`; здесь только
+//! попап, колонка горячих клавиш и запуск команды.
 
-use fm_core::command::Command;
-use fm_core::entry::SortKey;
+use fm_core::keys::KeyShortcuts;
+use fm_core::menu::{MenuNode, MenuState, TopMenu};
 use gpui_kit::base::Selectable as _;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
 };
 use gpui_kit::{
     Anchor, AnyElement, App, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    WeakEntity, Window, anchored, deferred, div,
+    MouseButton, ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _,
+    Styled as _, WeakEntity, Window, anchored, deferred, div,
 };
 
 use crate::app::TotalNavigator;
 use crate::theme;
 use crate::theme::TextToken as _;
 
-/// Заголовок верхнего меню.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TopMenu {
-    File,
-    Edit,
-    View,
-    Navigation,
-    Help,
-}
-
-impl TopMenu {
-    pub(crate) const ALL: [Self; 5] = [
-        Self::File,
-        Self::Edit,
-        Self::View,
-        Self::Navigation,
-        Self::Help,
-    ];
-
-    pub(crate) const fn index(self) -> usize {
-        match self {
-            Self::File => 0,
-            Self::Edit => 1,
-            Self::View => 2,
-            Self::Navigation => 3,
-            Self::Help => 4,
-        }
-    }
-
-    fn title(self) -> String {
-        match self {
-            Self::File => rust_i18n::t!("menu.file").to_string(),
-            Self::Edit => rust_i18n::t!("menu.edit").to_string(),
-            Self::View => rust_i18n::t!("menu.view").to_string(),
-            Self::Navigation => rust_i18n::t!("menu.navigation").to_string(),
-            Self::Help => rust_i18n::t!("menu.help").to_string(),
-        }
-    }
-}
-
-/// Снимок состояния панели на момент открытия меню.
-///
-/// Пункты строятся заново при каждом открытии, поэтому «погашено» и галочки
-/// всегда описывают то, что видно в окне сейчас.
 #[derive(Clone, Copy)]
-pub(crate) struct MenuState {
-    pub(crate) can_activate: bool,
-    pub(crate) can_go_back: bool,
-    pub(crate) can_go_forward: bool,
-    pub(crate) can_go_up: bool,
-    pub(crate) can_rename: bool,
-    pub(crate) can_delete: bool,
-    pub(crate) can_view: bool,
-    pub(crate) can_edit: bool,
-    pub(crate) can_transfer: bool,
-    pub(crate) can_mark: bool,
-    pub(crate) can_mark_all: bool,
-    pub(crate) has_marks: bool,
-    pub(crate) tabs: usize,
-    pub(crate) show_hidden: bool,
-    pub(crate) sort_key: SortKey,
-    pub(crate) sort_ascending: bool,
-    pub(crate) can_filter: bool,
+struct MenuSizes {
+    min_width: Pixels,
+    max_width: Pixels,
 }
 
-struct MenuEntry {
-    label: String,
-    shortcut: &'static str,
-    command: Option<Command>,
-    check: bool,
-    enabled: bool,
-    separator: bool,
+fn title(menu: TopMenu) -> String {
+    rust_i18n::t!(menu.title_key()).to_string()
 }
 
-impl MenuEntry {
-    fn item(label: String, shortcut: &'static str, command: Command, enabled: bool) -> Self {
-        Self {
-            label,
-            shortcut,
-            command: Some(command),
-            check: false,
-            enabled,
-            separator: false,
-        }
-    }
-
-    fn checked(
-        label: String,
-        shortcut: &'static str,
-        command: Command,
-        enabled: bool,
-        check: bool,
-    ) -> Self {
-        Self {
-            label,
-            shortcut,
-            command: Some(command),
-            check,
-            enabled,
-            separator: false,
-        }
-    }
-
-    fn separator() -> Self {
-        Self {
-            label: String::new(),
-            shortcut: "",
-            command: None,
-            check: false,
-            enabled: false,
-            separator: true,
-        }
-    }
-}
-
-fn label(key: &'static str) -> String {
-    rust_i18n::t!(key).to_string()
-}
-
-fn sort_entry(key: SortKey, text: String, shortcut: &'static str, state: &MenuState) -> MenuEntry {
-    let checked = state.sort_key == key;
-    let text = if checked {
-        format!("{text} {}", if state.sort_ascending { "↑" } else { "↓" })
-    } else {
-        text
-    };
-    let command = match key {
-        SortKey::Name => Command::SortByName,
-        SortKey::Size => Command::SortBySize,
-        SortKey::Modified => Command::SortByModified,
-        SortKey::Kind => Command::SortByKind,
-    };
-    MenuEntry::checked(text, shortcut, command, true, checked)
-}
-
-fn entries(menu: TopMenu, state: &MenuState) -> Vec<MenuEntry> {
-    match menu {
-        TopMenu::File => vec![
-            MenuEntry::item(
-                label("menu.item.open"),
-                "Enter",
-                Command::Activate,
-                state.can_activate,
-            ),
-            MenuEntry::item(label("menu.item.view"), "F3", Command::View, state.can_view),
-            MenuEntry::item(label("menu.item.edit"), "F4", Command::Edit, state.can_edit),
-            MenuEntry::separator(),
-            MenuEntry::item(
-                label("menu.item.copy"),
-                "F5",
-                Command::Copy,
-                state.can_transfer,
-            ),
-            MenuEntry::item(
-                label("menu.item.move"),
-                "F6",
-                Command::Move,
-                state.can_transfer,
-            ),
-            MenuEntry::item(
-                label("menu.item.new_folder"),
-                "F7",
-                Command::CreateDir,
-                true,
-            ),
-            MenuEntry::item(
-                label("menu.item.new_file"),
-                "Shift+F4",
-                Command::CreateFile,
-                true,
-            ),
-            MenuEntry::separator(),
-            MenuEntry::item(
-                label("menu.item.delete"),
-                "F8",
-                Command::Delete,
-                state.can_delete,
-            ),
-            MenuEntry::separator(),
-            MenuEntry::item(label("menu.item.quit"), "Ctrl+Q", Command::Quit, true),
-        ],
-        TopMenu::Edit => vec![
-            MenuEntry::item(
-                label("menu.item.rename"),
-                "F2",
-                Command::Rename,
-                state.can_rename,
-            ),
-            MenuEntry::separator(),
-            MenuEntry::item(
-                label("menu.item.toggle_mark"),
-                "Insert",
-                Command::ToggleMark,
-                state.can_mark,
-            ),
-            MenuEntry::item(
-                label("menu.item.mark_all"),
-                "Ctrl+A",
-                Command::MarkAll,
-                state.can_mark_all,
-            ),
-            MenuEntry::item(
-                label("menu.item.clear_marks"),
-                "Ctrl+Shift+A",
-                Command::ClearMarks,
-                state.has_marks,
-            ),
-            MenuEntry::item(
-                label("menu.item.invert_marks"),
-                "Ctrl+I",
-                Command::InvertMarks,
-                state.can_mark_all,
-            ),
-        ],
-        TopMenu::View => vec![
-            sort_entry(SortKey::Name, label("menu.item.sort_name"), "Ctrl+1", state),
-            sort_entry(SortKey::Size, label("menu.item.sort_size"), "Ctrl+2", state),
-            sort_entry(
-                SortKey::Modified,
-                label("menu.item.sort_modified"),
-                "Ctrl+3",
-                state,
-            ),
-            sort_entry(SortKey::Kind, label("menu.item.sort_kind"), "Ctrl+4", state),
-            MenuEntry::separator(),
-            MenuEntry::item(
-                label("menu.item.filter"),
-                "Ctrl+F",
-                Command::FocusFilter,
-                state.can_filter,
-            ),
-            MenuEntry::checked(
-                label("menu.item.hidden"),
-                "Ctrl+H",
-                Command::ToggleHidden,
-                true,
-                state.show_hidden,
-            ),
-        ],
-        TopMenu::Navigation => vec![
-            MenuEntry::item(
-                label("menu.item.back"),
-                "Alt+Left",
-                Command::Back,
-                state.can_go_back,
-            ),
-            MenuEntry::item(
-                label("menu.item.forward"),
-                "Alt+Right",
-                Command::Forward,
-                state.can_go_forward,
-            ),
-            MenuEntry::item(
-                label("menu.item.up"),
-                "Backspace",
-                Command::Leave,
-                state.can_go_up,
-            ),
-            MenuEntry::separator(),
-            MenuEntry::item(
-                label("menu.item.switch_pane"),
-                "Tab",
-                Command::SwitchPane,
-                true,
-            ),
-            MenuEntry::item(
-                label("menu.item.drive_left"),
-                "Alt+F1",
-                Command::DriveLeft,
-                true,
-            ),
-            MenuEntry::item(
-                label("menu.item.drive_right"),
-                "Alt+F2",
-                Command::DriveRight,
-                true,
-            ),
-            MenuEntry::separator(),
-            MenuEntry::item(label("menu.item.new_tab"), "Ctrl+T", Command::NewTab, true),
-            MenuEntry::item(
-                label("menu.item.close_tab"),
-                "Ctrl+W",
-                Command::CloseTab,
-                state.tabs > 1,
-            ),
-            MenuEntry::item(
-                label("menu.item.next_tab"),
-                "Ctrl+PgDn",
-                Command::NextTab,
-                state.tabs > 1,
-            ),
-            MenuEntry::item(
-                label("menu.item.previous_tab"),
-                "Ctrl+PgUp",
-                Command::PreviousTab,
-                state.tabs > 1,
-            ),
-            MenuEntry::separator(),
-            MenuEntry::item(label("menu.item.refresh"), "Ctrl+R", Command::Refresh, true),
-        ],
-        TopMenu::Help => vec![
-            MenuEntry::item(
-                label("menu.item.commands"),
-                "Ctrl+K",
-                Command::CommandPalette,
-                true,
-            ),
-            MenuEntry::item(
-                label("menu.item.tokens"),
-                "F12",
-                Command::ShowShowcase,
-                true,
-            ),
-        ],
-    }
-}
-
-/// Собирает попап меню с галочками и погашенными пунктами.
+/// Собирает попап меню с колонкой горячих клавиш, подменю и погашенными
+/// пунктами. Подпись рабочего пункта берётся из `shortcuts` — эффективной
+/// карты клавиш; литерал остаётся только у запланированных пунктов.
 pub(crate) fn build(
     menu: TopMenu,
     state: MenuState,
+    shortcuts: KeyShortcuts,
     weak: WeakEntity<TotalNavigator>,
     window: &mut Window,
     cx: &mut Context<TotalNavigator>,
 ) -> Entity<PopupMenu> {
-    let min_width = theme::menu_width().to_pixels(window.rem_size());
-    PopupMenu::build(window, cx, move |popup, _window, _cx| {
-        let mut popup = popup.min_w(min_width);
-        for entry in entries(menu, &state) {
-            if entry.separator {
-                popup = popup.separator();
-                continue;
-            }
+    let rem_size = window.rem_size();
+    let sizes = MenuSizes {
+        min_width: theme::menu_width().to_pixels(rem_size),
+        max_width: theme::menu_max_width().to_pixels(rem_size),
+    };
+    let nodes = fm_core::menu::entries(menu, &state);
+    PopupMenu::build(window, cx, move |popup, window, cx| {
+        populate(popup, nodes, &shortcuts, &weak, sizes, window, cx)
+    })
+}
 
-            let text = entry.label;
-            let shortcut = entry.shortcut;
-            let mut item = PopupMenuItem::element(move |_window, cx| row(&text, shortcut, cx));
-            if !entry.enabled {
-                item = item.disabled(true);
-            } else if let Some(command) = entry.command {
+fn populate(
+    mut popup: PopupMenu,
+    nodes: Vec<MenuNode>,
+    shortcuts: &KeyShortcuts,
+    weak: &WeakEntity<TotalNavigator>,
+    sizes: MenuSizes,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    popup = popup.min_w(sizes.min_width).max_w(sizes.max_width);
+
+    for node in nodes {
+        match node {
+            MenuNode::Separator => popup = popup.separator(),
+            MenuNode::Entry(entry) => {
+                let text = entry_text(&entry);
+                let shortcut = match entry.command {
+                    Some(command) => shortcuts.shortcut(command),
+                    None => entry.planned_shortcut.to_string(),
+                };
+                let planned = entry.planned;
+                let checked = entry.checked;
+                let hint = rust_i18n::t!("menu.planned").to_string();
+                let icon = if planned {
+                    Icon::new(IconName::Close)
+                } else if checked {
+                    Icon::new(IconName::Check)
+                } else {
+                    Icon::empty()
+                };
+                let mut item = PopupMenuItem::element(move |_window, cx| {
+                    row(&text, &shortcut, planned, &hint, cx)
+                })
+                .icon(icon);
+                if !entry.enabled {
+                    item = item.disabled(true);
+                } else if let Some(command) = entry.command {
+                    let weak = weak.clone();
+                    item = item.on_click(move |_event, window, cx| {
+                        let _ =
+                            weak.update(cx, |this, cx| this.run_menu_command(command, window, cx));
+                    });
+                }
+                if checked {
+                    item = item.checked(true);
+                }
+                popup = popup.item(item);
+            }
+            MenuNode::Submenu { label, items } => {
                 let weak = weak.clone();
-                item = item.on_click(move |_event, window, cx| {
-                    let _ = weak.update(cx, |this, cx| this.run_menu_command(command, window, cx));
+                let shortcuts = shortcuts.clone();
+                popup = popup.submenu(label_text(label), window, cx, move |submenu, window, cx| {
+                    populate(submenu, items.clone(), &shortcuts, &weak, sizes, window, cx)
                 });
             }
-            if entry.check {
-                item = item.checked(true);
-            }
-            popup = popup.item(item);
         }
-        popup
-    })
+    }
+
+    popup
+}
+
+fn label_text(key: &'static str) -> String {
+    rust_i18n::t!(key).to_string()
+}
+
+/// Подпись пункта: переведённый текст плюс стрелка активной сортировки.
+fn entry_text(entry: &fm_core::menu::MenuEntry) -> String {
+    let mut text = label_text(entry.label);
+    if let Some(ascending) = entry.sort_arrow {
+        text.push(' ');
+        text.push(if ascending { '↑' } else { '↓' });
+    }
+    text
 }
 
 /// Полоса заголовков и попап открытого меню.
@@ -398,7 +155,7 @@ pub(crate) fn render(
     for menu in TopMenu::ALL {
         let is_open = open == Some(menu);
         let trigger = Button::new(("menu", menu.index()))
-            .label(menu.title())
+            .label(title(menu))
             .ghost()
             .small()
             .open(is_open)
@@ -442,9 +199,10 @@ pub(crate) fn render(
     bar.into_any_element()
 }
 
-fn row(text: &str, shortcut: &'static str, cx: &App) -> AnyElement {
+fn row(text: &str, shortcut: &str, planned: bool, hint: &str, cx: &App) -> AnyElement {
     let muted = cx.theme().muted_foreground;
-    h_flex()
+    let mut row = h_flex()
+        .id(SharedString::from(format!("menu-row-{text}-{shortcut}")))
         .w_full()
         .items_center()
         .gap_2()
@@ -452,6 +210,7 @@ fn row(text: &str, shortcut: &'static str, cx: &App) -> AnyElement {
             div()
                 .flex_1()
                 .min_w_0()
+                .truncate()
                 .text_body()
                 .child(SharedString::from(text.to_string())),
         )
@@ -460,7 +219,13 @@ fn row(text: &str, shortcut: &'static str, cx: &App) -> AnyElement {
                 .flex_shrink_0()
                 .text_body()
                 .text_color(muted)
-                .child(SharedString::from(shortcut)),
-        )
-        .into_any_element()
+                .child(SharedString::from(shortcut.to_string())),
+        );
+
+    if planned {
+        let hint = hint.to_string();
+        row = row.tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx));
+    }
+
+    row.into_any_element()
 }

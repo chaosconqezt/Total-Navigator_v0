@@ -16,12 +16,34 @@ menu:
   view:
     en: View
     ru: Вид
+  mark:
+    en: Mark
+    ru: Выделение
   navigation:
     en: Navigation
     ru: Навигация
+  tabs:
+    en: Tabs
+    ru: Вкладки
+  tools:
+    en: Tools
+    ru: Инструменты
+  configuration:
+    en: Configuration
+    ru: Конфигурация
   help:
     en: Help
     ru: Помощь
+  roadmap:
+    en: Roadmap
+    ru: Roadmap
+  planned:
+    en: Planned feature, not available yet
+    ru: Запланированная функция, пока недоступна
+  submenu:
+    edit_view:
+      en: Edit/View
+      ru: Правка/Просмотр
   item:
     open:
       en: Open
@@ -32,6 +54,27 @@ menu:
     edit:
       en: Edit
       ru: Редактор
+    show_properties:
+      en: Show Properties Dialog
+      ru: Показать диалог свойств
+    properties:
+      en: Properties
+      ru: Свойства
+    change_attributes:
+      en: Change Attributes…
+      ru: Изменить атрибуты…
+    rename:
+      en: Rename…
+      ru: Переименовать…
+    rename_under_cursor:
+      en: Rename File/Folder Under Cursor…
+      ru: Переименовать файл/каталог под курсором…
+    mass_rename:
+      en: Multi-Rename Tool…
+      ru: Групповое переименование…
+    context_menu:
+      en: Show Context Menu
+      ru: Показать контекстное меню
     copy:
       en: Copy
       ru: Копировать
@@ -47,42 +90,201 @@ menu:
     delete:
       en: Delete
       ru: Удалить
+    compare_by_content:
+      en: Compare By Content…
+      ru: Сравнить по содержимому…
+    compare_by_internal:
+      en: Compare By Internal Tool…
+      ru: Сравнить внутренним инструментом…
+    pack:
+      en: Pack…
+      ru: Упаковать…
+    unpack:
+      en: Unpack…
+      ru: Распаковать…
+    test_archives:
+      en: Test Archive(s)
+      ru: Протестировать архив(ы)
+    create_shortcut:
+      en: Create Shortcut…
+      ru: Создать ярлык…
+    split_file:
+      en: Split File…
+      ru: Разбить файл…
+    combine_files:
+      en: Combine Files…
+      ru: Собрать файлы…
+    checksum_create:
+      en: Create Checksum File(s) (CRC…)
+      ru: Посчитать CRC-суммы (SHA, MD5 и пр.)…
+    checksum_verify:
+      en: Verify Checksum Files (SHA, MD5…)
+      ru: Проверить CRC-суммы (SHA, MD5 и пр.)…
+    calculate_size:
+      en: Calculate Occupied Space
+      ru: Подсчитать занимаемое место
     quit:
       en: Quit
       ru: Выход
-    rename:
-      en: Rename
-      ru: Переименовать
     toggle_mark:
       en: Mark
       ru: Отметить
     mark_all:
-      en: Mark all
-      ru: Отметить всё
+      en: Select All
+      ru: Выделить всё
     clear_marks:
-      en: Clear marks
-      ru: Снять отметки
+      en: Unselect All
+      ru: Снять всё выделение
     invert_marks:
-      en: Invert marks
-      ru: Инвертировать отметки
+      en: Invert Selection
+      ru: Инвертировать выделение
+    select_all_scope:
+      en: Select All (Files/Folders)
+      ru: Выделить всё (файлы/папки)
+    unselect_all_scope:
+      en: Unselect All (Files/Folders)
+      ru: Снять всё выделение (файлы/папки)
+    invert_selection_scope:
+      en: Invert Selection (Files/Folders)
+      ru: Инвертировать выделение (файлы/папки)
+    invert_files:
+      en: Files
+      ru: Файлы
+    invert_folders:
+      en: Folders
+      ru: Папки
+    select_by_mask:
+      en: Select All Files by Name…
+      ru: Выделить все файлы по имени…
+    deselect_by_mask:
+      en: Unselect by Name…
+      ru: Снять выделение по имени…
+    select_by_extension:
+      en: Select Files/Folders by Extension
+      ru: Выделить файлы/папки по расширению
+    unselect_by_extension:
+      en: Unselect by Extension
+      ru: Снять выделение по расширению
+    select_name_extension:
+      en: Select All Files by Name + Extension
+      ru: Выделить все файлы по имени+расширению
+    unselect_name_extension:
+      en: Unselect by Name + Extension
+      ru: Снять выделение по имени+расширению
+    select_all_files:
+      en: Files
+      ru: Файлы
+    select_all_folders:
+      en: Folders
+      ru: Папки
+    unselect_all_files:
+      en: Files
+      ru: Файлы
+    unselect_all_folders:
+      en: Folders
+      ru: Папки
+    select_same_path:
+      en: Select All Files with Same Path
+      ru: Выделить все файлы с этим путём
+    unselect_same_path:
+      en: Unselect All Files with Same Path
+      ru: Снять всё выделение с этим путём
+    save_selection:
+      en: Save Selection…
+      ru: Сохранить выделение…
+    restore_selection:
+      en: Restore Selection…
+      ru: Восстановить выделение…
+    save_selection_unicode:
+      en: Save Selection to File (Unicode)…
+      ru: Сохранить выделение в файл (Юникод)…
+    save_selection_ansi:
+      en: Save Selection to File (ANSI)…
+      ru: Сохранить выделение в файл (ANSI)…
+    load_selection_file:
+      en: Load Selection from File…
+      ru: Загрузить выделение из файла…
+    load_selection_clipboard:
+      en: Load Selection from Clipboard…
+      ru: Загрузить выделение из буфера обмена…
+    compare_directories:
+      en: Compare Directories
+      ru: Сравнить каталоги
+    compare_subdirectories:
+      en: Compare Including Subdirectories
+      ru: Сравнить с подкаталогами
+    compare_hide_identical:
+      en: Compare Hiding Identical Files
+      ru: Сравнить, скрыв одинаковые файлы
+    brief:
+      en: Brief
+      ru: Краткий
+    detailed:
+      en: Detailed
+      ru: Подробный
+    quick_view:
+      en: Quick View
+      ru: Быстрый просмотр
+    thumbnails:
+      en: Thumbnail View
+      ru: Просмотр эскизов
     filter:
-      en: Filter
-      ru: Фильтр
-    hidden:
-      en: Hidden files
-      ru: Скрытые файлы
+      en: Filter…
+      ru: Фильтр…
+    filter_all:
+      en: All Files
+      ru: Все файлы
+    filter_programs:
+      en: Programs
+      ru: Программы
+    filter_images:
+      en: Images
+      ru: Изображения
+    filter_selected:
+      en: Show Only Selected Objects
+      ru: Показать только выделенные объекты
+    filter_no_subdirs:
+      en: Show All Files Without Subdirectories
+      ru: Показать все файлы без подкаталогов
+    filter_no_subdirs_selected:
+      en: Show All Files Without Subdirectories (Selected)
+      ru: Показать все файлы без подкаталогов (с выделенным)
+    filter_exclusion_list:
+      en: Use File Name Exclusion List
+      ru: Использовать список исключений файловых имён
     sort_name:
-      en: Name
-      ru: Имя
+      en: By Name
+      ru: По имени
     sort_size:
-      en: Size
-      ru: Размер
+      en: By Size
+      ru: По размеру
     sort_modified:
-      en: Modified
-      ru: Изменён
+      en: By Date/Time
+      ru: По дате/времени
     sort_kind:
-      en: Type
-      ru: Тип
+      en: By Type
+      ru: По типу
+    sort_unsorted:
+      en: Unsorted
+      ru: Без сортировки
+    sort_reverse:
+      en: Reverse Order
+      ru: В обратном порядке
+    count_all_sizes:
+      en: Count Sizes of All Subdirectories
+      ru: Подсчитать размеры всех подкаталогов
+    update_thumbnails:
+      en: Update Selected Thumbnails
+      ru: Обновить выбранные эскизы
+    directory_tree:
+      en: Directory Tree…
+      ru: Дерево каталогов…
+    directory_tree_panel:
+      en: Directory Tree in Separate Panel…
+      ru: Дерево каталогов в отдельной панели…
+    panel_sizes_equal:
+      en: Set Panel Sizes Equal
+      ru: Установить размеры панелей одинаковыми
     back:
       en: Back
       ru: Назад
@@ -90,38 +292,203 @@ menu:
       en: Forward
       ru: Вперёд
     up:
-      en: Up one level
-      ru: На уровень вверх
-    switch_pane:
-      en: Switch pane
-      ru: Сменить панель
-    drive_left:
-      en: Left pane drive
-      ru: Диск левой панели
-    drive_right:
-      en: Right pane drive
-      ru: Диск правой панели
+      en: Go to Parent Directory
+      ru: Перейти в родительский каталог
+    open_under_cursor:
+      en: Open Directory/Archive Under Cursor
+      ru: Открыть каталог/архив под курсором
+    root:
+      en: Go to Root Directory
+      ru: Перейти в корневой каталог
+    history:
+      en: Directory History
+      ru: История каталогов
+    history_no_scan:
+      en: Directory History Without Scanning
+      ru: История каталогов без сканирования
+    favorites:
+      en: Favorite Directories
+      ru: Избранные каталоги
+    next_drive:
+      en: Go to Next Drive
+      ru: Перейти к следующему диску
+    previous_drive:
+      en: Go to Previous Drive
+      ru: Перейти к предыдущему диску
+    source_target:
+      en: Target = Source
+      ru: Получатель = Источник
+    swap_active:
+      en: Swap Panels (Active Tabs)
+      ru: Поменять панели (активные вкладки)
+    swap_all:
+      en: Swap Panels (All Tabs)
+      ru: Поменять панели (все вкладки)
+    open_left:
+      en: Open Directory/Archive in Left Panel
+      ru: Открыть каталог/архив в левой панели
+    open_right:
+      en: Open Directory/Archive in Right Panel
+      ru: Открыть каталог/архив в правой панели
+    sync_dirs:
+      en: Synchronous Directory Change in Both Panels
+      ru: Синхронная смена каталогов в панелях
     new_tab:
-      en: New tab
-      ru: Новая вкладка
-    close_tab:
-      en: Close tab
-      ru: Закрыть вкладку
+      en: New Tab for Current Folder
+      ru: Новая вкладка для текущей папки
+    new_tab_background:
+      en: New Tab for Current Folder in Background
+      ru: Новая вкладка для текущей папки в фоне
+    lock_tab:
+      en: Lock/Unlock Tab
+      ru: Заблокировать/разблокировать вкладку
+    partial_lock:
+      en: Partial Lock/Unlock
+      ru: Частичная блокировка/разблокировка
+    open_dir_new_tab:
+      en: Open Folder in New Tab…
+      ru: Открыть папку в новой вкладке…
+    open_dir_other:
+      en: Open Folder in New Tab (Other Panel)…
+      ru: Открыть папку в новой вкладке (другая панель)…
     next_tab:
-      en: Next tab
-      ru: Следующая вкладка
+      en: Switch to Next Tab
+      ru: Перейти к следующей вкладке
     previous_tab:
-      en: Previous tab
-      ru: Предыдущая вкладка
-    refresh:
-      en: Refresh
-      ru: Обновить
+      en: Switch to Previous Tab
+      ru: Перейти к предыдущей вкладке
+    close_tab:
+      en: Close Tab
+      ru: Закрыть вкладку
+    close_all_tabs:
+      en: Close All Tabs
+      ru: Закрыть все вкладки
+    search_files:
+      en: Search Files…
+      ru: Поиск файлов…
+    synchronize_dirs:
+      en: Synchronize Directories…
+      ru: Синхронизировать каталоги…
+    cut_clipboard:
+      en: Cut Selected Files to Clipboard
+      ru: Вырезать выбранные файлы в буфер обмена
+    copy_clipboard:
+      en: Copy Selected Files to Clipboard
+      ru: Копировать выбранные файлы в буфер обмена
+    paste_clipboard:
+      en: Paste from Clipboard into Current Directory
+      ru: Вставить из буфера в текущий каталог
+    copy_names:
+      en: Copy File Names to Clipboard
+      ru: Копировать имена файлов в буфер обмена
+    copy_names_paths:
+      en: Copy File Names with Paths
+      ru: Копировать имена файлов с путями
+    copy_names_unc:
+      en: Copy File Names with UNC Paths
+      ru: Копировать имена файлов с UNC-путями
+    copy_source_path:
+      en: Copy Source Path to Clipboard
+      ru: Копировать путь источника в буфер обмена
+    copy_target_path:
+      en: Copy Target Path to Clipboard
+      ru: Копировать путь приёмника в буфер обмена
+    command_line:
+      en: Place Cursor on Command Line
+      ru: Поместить курсор в командную строку
+    copy_path_command_line:
+      en: Copy Path to Command Line
+      ru: Копировать путь в командную строку
+    clear_command_line:
+      en: Clear Command Line
+      ru: Очистить командную строку
+    command_console:
+      en: Open Command Console
+      ru: Открыть командную консоль
+    options:
+      en: Settings…
+      ru: Настройка…
+    keyboard_shortcuts:
+      en: Keyboard Shortcuts…
+      ru: Сочетания клавиш…
+    about:
+      en: About Total Navigator…
+      ru: О программе Total Navigator…
     commands:
       en: Commands
       ru: Команды
     tokens:
-      en: UI tokens
+      en: UI Tokens
       ru: Токены UI
+    encode_files:
+      en: Encode (MIME, UUE, XXE)…
+      ru: Кодировать (MIME, UUE, XXE)…
+    decode_files:
+      en: Decode (MIME, UUE, XXE, BinHex, yEnc)…
+      ru: Декодировать (MIME, UUE, XXE, BinHex, yEnc)…
+    panels_stacked:
+      en: Panels Stacked
+      ru: Панели одна над другой
+    hide_inactive_panel:
+      en: Hide Inactive Panel
+      ru: Скрыть неактивную панель
+    advanced_settings:
+      en: Advanced Settings
+      ru: Расширенные настройки
+    refresh:
+      en: Refresh Panel Contents
+      ru: Обновить содержимое панели
+    enable_watch:
+      en: Enable Directory Watching
+      ru: Включить слежение за каталогами
+    branch_view:
+      en: Branch View
+      ru: Плоский режим
+    toggle_hidden:
+      en: Show Hidden Files
+      ru: Показывать скрытые файлы
+    drive_left:
+      en: Left Panel Drive
+      ru: Диск левой панели
+    drive_right:
+      en: Right Panel Drive
+      ru: Диск правой панели
+    edit_path:
+      en: Edit Path in Panel Header
+      ru: Редактировать путь в заголовке панели
+    switch_pane:
+      en: Switch Panel
+      ru: Сменить панель
+    file_basket:
+      en: File Basket…
+      ru: Корзина файлов…
+    recent_files:
+      en: Recent Files…
+      ru: Недавние файлы…
+    extension_column:
+      en: Separate Extension Column
+      ru: Колонка расширений
+    tab_context_menu:
+      en: Tab Context Menu
+      ru: Меню вкладки
+    restore_tabs:
+      en: Restore Tabs on Startup
+      ru: Восстанавливать вкладки при запуске
+    search_duplicates:
+      en: Find Duplicate Files…
+      ru: Поиск дубликатов…
+    user_menu:
+      en: User Menu…
+      ru: Пользовательское меню…
+    file_templates:
+      en: New File from Template…
+      ru: Новый файл из шаблона…
+    system_places:
+      en: System Places
+      ru: Системные места
+    git_plugin:
+      en: Git Plugin
+      ru: Git-плагин
 toolbar:
   back:
     en: Back (Alt+Left)
@@ -194,6 +561,9 @@ palette:
   rename:
     en: Rename
     ru: Переименовать
+  mass_rename:
+    en: Batch rename
+    ru: Массовое переименование
   create_dir:
     en: New folder
     ru: Новая папка
@@ -212,6 +582,27 @@ palette:
   switch_pane:
     en: Switch pane
     ru: Сменить панель
+  branch_view:
+    en: Branch view
+    ru: Плоский режим
+  thumbnails:
+    en: Thumbnails
+    ru: Эскизы
+  select_by_mask:
+    en: Select by mask
+    ru: Выделить по маске
+  deselect_by_mask:
+    en: Deselect by mask
+    ru: Снять по маске
+  select_same_extension:
+    en: Select same extension
+    ru: Выделить с тем же расширением
+  properties:
+    en: Properties
+    ru: Свойства
+  change_attributes:
+    en: Change attributes
+    ru: Изменить атрибуты
   showcase:
     en: UI tokens
     ru: Токены UI
@@ -228,6 +619,12 @@ common:
   close:
     en: Close
     ru: Закрыть
+  select:
+    en: Select
+    ru: Выделить
+  deselect:
+    en: Deselect
+    ru: Снять
   create:
     en: Create
     ru: Создать
@@ -256,6 +653,12 @@ command:
   rename:
     en: Rename
     ru: Переименование
+  mass_rename:
+    en: Batch rename
+    ru: Массовое переименование
+  change_attributes:
+    en: Changing attributes
+    ru: Изменение атрибутов
   create_dir:
     en: New folder
     ru: Новая папка
@@ -269,14 +672,213 @@ notice:
   done_skipped:
     en: "%{action} · %{count} · skipped %{skipped}"
     ru: "%{action} · %{count} · пропущено %{skipped}"
+  done_source_kept:
+    en: "%{action} · %{count} · skipped %{skipped} · source kept"
+    ru: "%{action} · %{count} · пропущено %{skipped} · источник сохранён"
   checking_conflicts:
     en: Checking for conflicts…
     ru: Проверка конфликтов…
+  selected:
+    en: "Selected: %{count}"
+    ru: "Выделено: %{count}"
+  deselected:
+    en: "Deselected: %{count}"
+    ru: "Снято: %{count}"
+  no_matches:
+    en: Nothing matched the mask
+    ru: Под маску ничего не подошло
+  mass_rename_directory_only:
+    en: Batch rename works in a normal folder only
+    ru: Массовое переименование доступно только в обычной папке
+  attributes_windows_only:
+    en: Changing attributes will be added for this platform later
+    ru: Изменение атрибутов для этой платформы добавят позже
 dialog:
+  mask:
+    select:
+      en: Select by mask
+      ru: Выделить по маске
+    deselect:
+      en: Deselect by mask
+      ru: Снять по маске
+    placeholder:
+      en: "*.txt; *.md"
+      ru: "*.txt; *.md"
+  change_attributes:
+    title:
+      en: Change Attributes
+      ru: Изменить атрибуты
+  properties:
+    title:
+      en: Properties
+      ru: Свойства
+    apply:
+      en: Apply
+      ru: Применить
+    objects:
+      en: "Objects: %{count}"
+      ru: "Объектов: %{count}"
+    dates:
+      en: Dates
+      ru: Даты
+    change:
+      en: Change
+      ru: Изменить
+    not_set:
+      en: Not set
+      ru: Не задано
+    different:
+      en: Different values
+      ru: Разные значения
+    attribute_keep:
+      en: Leave unchanged
+      ru: Не менять
+    attribute_set:
+      en: Set
+      ru: Установить
+    attribute_clear:
+      en: Clear
+      ru: Снять
+    presence_all:
+      en: all
+      ru: все
+    presence_none:
+      en: none
+      ru: нет
+    presence_mixed:
+      en: mixed
+      ru: смешано
+    name:
+      en: Name
+      ru: Имя
+    path:
+      en: Path
+      ru: Путь
+    kind:
+      en: Type
+      ru: Тип
+    kind_file:
+      en: File
+      ru: Файл
+    kind_directory:
+      en: Folder
+      ru: Папка
+    kind_symlink:
+      en: Link
+      ru: Ссылка
+    kind_other:
+      en: Other
+      ru: Другое
+    size:
+      en: Size
+      ru: Размер
+    calculating:
+      en: Calculating…
+      ru: Подсчёт…
+    created:
+      en: Created
+      ru: Создан
+    modified:
+      en: Modified
+      ru: Изменён
+    accessed:
+      en: Accessed
+      ru: Открыт
+    attributes:
+      en: Attributes
+      ru: Атрибуты
+    readonly:
+      en: read-only
+      ru: только чтение
+    hidden:
+      en: hidden
+      ru: скрытый
+    system:
+      en: system
+      ru: системный
+    archive:
+      en: archive
+      ru: архивный
+    reparse:
+      en: link
+      ru: ссылка
+    permissions:
+      en: Permissions
+      ru: Права
+    target:
+      en: Target
+      ru: Цель
   rename:
     title:
       en: Rename
       ru: Переименовать
+  mass_rename:
+    title:
+      en: Batch rename
+      ru: Массовое переименование
+    scope:
+      en: "%{count} objects selected"
+      ru: "Выбрано объектов: %{count}"
+    prefix:
+      en: Prefix
+      ru: Префикс
+    prefix_hint:
+      en: Added before the name
+      ru: Добавляется перед именем
+    suffix:
+      en: Suffix
+      ru: Суффикс
+    suffix_hint:
+      en: Added after the name
+      ru: Добавляется после имени
+    find:
+      en: Find
+      ru: Найти
+    find_hint:
+      en: Part of the name
+      ru: Часть имени
+    replace:
+      en: Replace with
+      ru: Заменить на
+    replace_hint:
+      en: New text
+      ru: Новый текст
+    counter:
+      en: Counter
+      ru: Счётчик
+    counter_hint:
+      en: "01"
+      ru: "01"
+    counter_note:
+      en: "01 starts at 1 with two digits"
+      ru: "01 — начать с 1, два знака"
+    counter_invalid:
+      en: Counter must be a number
+      ru: Счётчик должен быть числом
+    was:
+      en: Was
+      ru: Было
+    will:
+      en: Will be
+      ru: Стало
+    status_invalid:
+      en: invalid
+      ru: недопустимо
+    status_duplicate:
+      en: duplicate
+      ru: дубликат
+    status_taken:
+      en: taken
+      ru: занято
+    summary:
+      en: "Rename %{count} of %{total}"
+      ru: "Будет переименовано: %{count} из %{total}"
+    blocked:
+      en: "%{count} names conflict — fix them to continue"
+      ru: "Конфликтов: %{count} — исправьте имена"
+    more:
+      en: "…and %{count} more"
+      ru: "…и ещё %{count}"
   create_dir:
     title:
       en: New folder
@@ -339,12 +941,6 @@ dialog:
       en: Destination folder
       ru: Папка назначения
 pane:
-  left:
-    en: Left panel
-    ru: Левая панель
-  right:
-    en: Right panel
-    ru: Правая панель
   drives:
     tooltip:
       en: Drives (Alt+F1 / Alt+F2)
@@ -406,6 +1002,9 @@ pane:
     marked:
       en: "Marked: %{count} · %{size}"
       ru: "Отмечено: %{count} · %{size}"
+    marked_other:
+      en: "Marked: %{count} · %{size} (+%{other} in other panel)"
+      ru: "Отмечено: %{count} · %{size} (+%{other} в другой панели)"
 status:
   hint:
     en: Tab pane · Enter open · Insert mark · Space size · Ctrl+A all
@@ -419,10 +1018,34 @@ status:
   progress:
     en: "%{label} · %{done}/%{total}"
     ru: "%{label} · %{done}/%{total}"
+  queued:
+    en: "+%{count} queued"
+    ru: "+%{count} в очереди"
 viewer:
+  quick_view:
+    en: Quick view
+    ru: Быстрый просмотр
+  no_file:
+    en: Select a file to preview
+    ru: Выберите файл для просмотра
   hint:
-    en: Esc — close
-    ru: Esc — закрыть
+    en: Ctrl+F find · Ctrl+scroll zoom · F8 error
+    ru: Ctrl+F поиск · Ctrl+scroll зум · F8 ошибка
+  find:
+    en: Find
+    ru: Поиск
+  wrap:
+    en: Wrap
+    ru: Перенос
+  search_placeholder:
+    en: Find in file
+    ru: Поиск по файлу
+  search_count:
+    en: "%{current} / %{total}"
+    ru: "%{current} / %{total}"
+  search_count_capped:
+    en: "%{current} / %{total}+"
+    ru: "%{current} / %{total}+"
   loading:
     en: Loading…
     ru: Загрузка…
@@ -438,6 +1061,15 @@ viewer:
   image:
     en: Image
     ru: Изображение
+  markdown:
+    en: Markdown
+    ru: Markdown
+  diff:
+    en: Diff
+    ru: Diff
+  no_problems:
+    en: No errors or warnings
+    ru: Ошибок и предупреждений нет
   image_failed:
     en: Cannot display this image
     ru: Не удалось показать изображение
@@ -455,8 +1087,8 @@ viewer:
     ru: "Не удалось открыть окно просмотра: %{message}"
 editor:
   hint:
-    en: Ctrl+F find · Ctrl+G line · Ctrl+S save · Ctrl+W close · Ctrl+± zoom
-    ru: Ctrl+F поиск · Ctrl+G строка · Ctrl+S сохранить · Ctrl+W закрыть · Ctrl+± зум
+    en: Ctrl+F find · Ctrl+G line · Ctrl+S save · F5 reload · Ctrl+M bracket · Ctrl+W close · Ctrl+± zoom
+    ru: Ctrl+F поиск · Ctrl+G строка · Ctrl+S сохранить · F5 перечитать · Ctrl+M скобка · Ctrl+W закрыть · Ctrl+± зум
   dirty:
     en: Unsaved changes
     ru: Есть изменения
@@ -472,15 +1104,12 @@ editor:
   open_failed:
     en: "Cannot open the editor window: %{message}"
     ru: "Не удалось открыть окно редактора: %{message}"
-  json_checking:
-    en: JSON…
-    ru: JSON…
-  json_valid:
-    en: JSON ✓
-    ru: JSON ✓
-  json_invalid:
-    en: "JSON · line %{line}, col %{column}"
-    ru: "JSON · строка %{line}, столбец %{column}"
+  check_invalid:
+    en: "%{kind} · line %{line}, col %{column}"
+    ru: "%{kind} · строка %{line}, столбец %{column}"
+  check_too_large:
+    en: "%{kind} · too large to check"
+    ru: "%{kind} · слишком большой для проверки"
   auto:
     en: auto
     ru: авто
@@ -490,6 +1119,36 @@ editor:
   encoding_locked:
     en: Discard changes before changing the encoding
     ru: Отмените изменения перед сменой кодировки
+  readonly_enable:
+    en: Read-only
+    ru: Только чтение
+  readonly_disable:
+    en: Editing
+    ru: Правка
+  readonly_notice:
+    en: Read-only mode is on
+    ru: Включён режим «Только чтение»
+  save_not_ready:
+    en: The file is still loading or saving
+    ru: Файл ещё загружается или сохраняется
+  external_changed:
+    en: The file changed on disk
+    ru: Файл изменён на диске
+  reload:
+    en: Reload
+    ru: Перезагрузить
+  ignore:
+    en: Ignore
+    ru: Игнорировать
+  compare:
+    en: Compare
+    ru: Сравнить
+  planned:
+    en: Planned feature, not available yet
+    ru: Запланированная функция, пока недоступна
+  eol_hint:
+    en: Click to switch CRLF and LF
+    ru: Клик переключает CRLF и LF
   position:
     en: "Ln %{line}, Col %{col}"
     ru: "Стр %{line}, Стлб %{col}"
@@ -522,6 +1181,16 @@ editor:
     overwrite:
       en: Overwrite
       ru: Перезаписать
+  reload_dirty:
+    title:
+      en: Reload from disk?
+      ru: Перечитать файл с диска?
+    description:
+      en: Unsaved changes will be lost.
+      ru: Несохранённые изменения будут потеряны.
+    ok:
+      en: Reload
+      ru: Перечитать
   quit_dirty:
     title:
       en: Quit without saving?
@@ -534,14 +1203,17 @@ editor:
       ru: Выйти
   discard:
     title:
-      en: Discard changes?
-      ru: Отменить изменения?
+      en: Save changes?
+      ru: Сохранить изменения?
     description:
       en: Unsaved changes will be lost.
       ru: Несохранённые изменения будут потеряны.
     ok:
-      en: Discard
-      ru: Отменить
+      en: Don't save
+      ru: Не сохранять
+    save:
+      en: Save
+      ru: Сохранить
 showcase:
   open:
     en: UI tokens
@@ -570,6 +1242,9 @@ showcase:
   badges:
     en: Status badges
     ru: Бейджи состояния
+  progress:
+    en: Progress
+    ru: Прогресс
   path:
     en: Path segments
     ru: Сегменты пути
@@ -601,6 +1276,12 @@ error:
   sandbox_unavailable:
     en: The sandbox folder is unavailable
     ru: Папка песочницы недоступна
+  boundary_missing:
+    en: File access is not configured
+    ru: Доступ к файлам не настроен
+  external_into_sandbox:
+    en: External files cannot be dropped into the sandbox
+    ru: Внешние файлы нельзя перетащить в песочницу
   not_found:
     en: "Not found: %{path}"
     ru: "Не найдено: %{path}"
@@ -619,6 +1300,9 @@ error:
   canceled:
     en: Operation canceled
     ru: Операция отменена
+  changed:
+    en: "The file changed on disk: %{path}"
+    ru: "Файл изменён на диске: %{path}"
   watch:
     en: "Auto-refresh unavailable: %{message}"
     ru: "Автообновление недоступно: %{message}"
@@ -628,6 +1312,9 @@ error:
   name_empty:
     en: Enter a name
     ru: Введите имя
+  name_too_long:
+    en: The name is too long
+    ru: Слишком длинное имя
   name_reserved:
     en: This name is reserved
     ru: Это имя зарезервировано

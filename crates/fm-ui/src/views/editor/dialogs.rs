@@ -1,11 +1,19 @@
 //! Диалоги редактора: конфликт на диске, потеря изменений, переход к строке.
 
-use gpui_kit::component::button::ButtonVariant;
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{Input, InputState, Position};
 use gpui_kit::component::{Sizable as _, WindowExt as _};
-use gpui_kit::{AppContext as _, Context, Focusable as _, ParentElement as _, Window};
+use gpui_kit::{
+    AppContext as _, Context, Focusable as _, ParentElement as _, Styled as _, Window, div,
+};
 
 use super::EditorWindow;
+use crate::theme;
+use crate::theme::TextToken as _;
 use crate::views::dialogs;
 
 impl EditorWindow {
@@ -26,28 +34,122 @@ impl EditorWindow {
         }
     }
 
+    /// Закрытие с несохранёнными правками: сохранить, потерять или отмена.
+    ///
+    /// Повторный клик по крестику не открывает второй диалог поверх первого.
     pub(super) fn confirm_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.open_alert_dialog(cx, |alert, _, _| {
-            alert
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let save = weak.clone();
+            dialog
                 .title(dialogs::title(
                     rust_i18n::t!("editor.discard.title").to_string(),
                 ))
-                .description(rust_i18n::t!("editor.discard.description").to_string())
-                .confirm()
-                .ok_text(rust_i18n::t!("editor.discard.ok").to_string())
-                .ok_variant(ButtonVariant::Danger)
-                .cancel_text(rust_i18n::t!("common.cancel").to_string())
-                .on_ok(|_, window, _| {
-                    window.remove_window();
-                    true
-                })
+                .child(
+                    div()
+                        .text_body()
+                        .child(rust_i18n::t!("editor.discard.description").to_string()),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .gap_2()
+                        .child(
+                            Button::new("editor-discard-cancel")
+                                .small()
+                                .outline()
+                                .w(theme::button_width())
+                                .label(rust_i18n::t!("common.cancel").to_string())
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("editor-discard-confirm")
+                                .small()
+                                .outline()
+                                .w(theme::button_width())
+                                .label(rust_i18n::t!("editor.discard.ok").to_string())
+                                .on_click(|_, window, cx| {
+                                    window.close_dialog(cx);
+                                    window.remove_window();
+                                }),
+                        )
+                        .child(
+                            Button::new("editor-discard-save")
+                                .small()
+                                .primary()
+                                .w(theme::button_width())
+                                .label(rust_i18n::t!("editor.discard.save").to_string())
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    save.update(cx, |this, cx| this.save_and_close(window, cx))
+                                        .ok();
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// Перезагрузка с диска при несохранённых правках спрашивает согласие.
+    ///
+    /// Enter не должен молча терять правки: диалог собран как обычный
+    /// `Dialog` с явными кнопками, а фокус по умолчанию стоит на отмене.
+    pub(super) fn confirm_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        let cancel_focus = cx.focus_handle();
+        let initial = Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial.replace(false) {
+                cancel_focus.focus(window, cx);
+            }
+            let reload = weak.clone();
+            dialog
+                .title(dialogs::title(
+                    rust_i18n::t!("editor.reload_dirty.title").to_string(),
+                ))
+                .child(
+                    div()
+                        .text_body()
+                        .child(rust_i18n::t!("editor.reload_dirty.description").to_string()),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .gap_2()
+                        .child(
+                            Button::new("editor-reload-cancel")
+                                .small()
+                                .outline()
+                                .w(theme::button_width())
+                                .track_focus(&cancel_focus)
+                                .label(rust_i18n::t!("common.cancel").to_string())
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("editor-reload-confirm")
+                                .small()
+                                .danger()
+                                .w(theme::button_width())
+                                .label(rust_i18n::t!("editor.reload_dirty.ok").to_string())
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    reload.update(cx, |this, cx| this.load(window, cx)).ok();
+                                }),
+                        ),
+                )
         });
     }
 
     pub(super) fn confirm_overwrite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let weak = cx.entity().downgrade();
+        // Диалог может закрыться кнопкой, Esc или кликом мимо. Только
+        // подтверждение перезаписи должно сохранить «закрыть после записи».
+        let confirmed = Rc::new(Cell::new(false));
         window.open_alert_dialog(cx, move |alert, _, _| {
             let weak = weak.clone();
+            let cancel_weak = weak.clone();
+            let ok_confirmed = confirmed.clone();
+            let close_confirmed = confirmed.clone();
             alert
                 .title(dialogs::title(
                     rust_i18n::t!("editor.changed_on_disk.title").to_string(),
@@ -58,9 +160,17 @@ impl EditorWindow {
                 .ok_variant(ButtonVariant::Danger)
                 .cancel_text(rust_i18n::t!("common.cancel").to_string())
                 .on_ok(move |_, window, cx| {
+                    ok_confirmed.set(true);
                     weak.update(cx, |this, cx| this.save_editor_inner(true, window, cx))
                         .ok();
                     true
+                })
+                .on_close(move |_, _, cx| {
+                    if !close_confirmed.get() {
+                        cancel_weak
+                            .update(cx, |this, _| this.close_after_save = false)
+                            .ok();
+                    }
                 })
         });
     }

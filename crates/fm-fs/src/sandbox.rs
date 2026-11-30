@@ -80,6 +80,27 @@ impl Sandbox {
             Err(FsError::NotFound(path))
         }
     }
+
+    /// Для операций над самой записью: удаление, переименование, свойства.
+    ///
+    /// Последний компонент не канонизируется, поэтому символическая ссылка
+    /// остаётся ссылкой, а битая ссылка не превращается в `NotFound`. Границу
+    /// проверяет её каталог.
+    pub fn entry(&self, path: impl AsRef<Path>) -> Result<PathBuf, FsError> {
+        let path = self.target(path)?;
+        if std::fs::symlink_metadata(&path).is_ok() {
+            Ok(path)
+        } else {
+            Err(FsError::NotFound(path))
+        }
+    }
+
+    /// Путь записи, которой ещё может не быть: имя сохраняется как введено,
+    /// проверяется и канонизируется только каталог.
+    pub fn target(&self, path: impl AsRef<Path>) -> Result<PathBuf, FsError> {
+        let path = canonicalize_parent(path.as_ref())?;
+        self.ensure_within(path)
+    }
 }
 
 /// Путь песочницы по умолчанию для текущей платформы.
@@ -92,6 +113,24 @@ pub fn default_root() -> PathBuf {
 #[cfg(not(target_os = "windows"))]
 pub fn default_root() -> PathBuf {
     PathBuf::from("/vibecode/Copirust/sandbox")
+}
+
+/// Нормализует путь, не разыменовывая последний компонент.
+///
+/// Так адресуется сама запись каталога: символическая ссылка остаётся ссылкой,
+/// а её цель не подменяет путь.
+pub(crate) fn canonicalize_parent(path: &Path) -> Result<PathBuf, FsError> {
+    let Some(name) = path.file_name() else {
+        return canonicalize_allow_missing(path);
+    };
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let parent = canonicalize_allow_missing(parent)?;
+    Ok(parent.join(name))
 }
 
 pub(crate) fn canonicalize_allow_missing(path: &Path) -> Result<PathBuf, FsError> {
